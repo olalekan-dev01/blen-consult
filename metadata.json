@@ -1,0 +1,6 @@
+{
+  "name": "BLEN Consult — AI Business Foundation",
+  "description": "AI-powered business operations platform for BLEN Consult with LangGraph workflow orchestration, grounded RAG knowledge retrieval, Neon PostgreSQL/pgvector persistence, consultation scheduling, automated follow-ups, and human-in-the-loop oversight.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

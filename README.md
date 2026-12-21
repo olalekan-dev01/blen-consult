@@ -1,11 +1,97 @@
-<div align="center">
+# BLEN Consult — AI-Powered Business Foundation
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+> **ATF AI Challenge · Team Frontier Titans · Project Lead: Endurance Ogashi**  
+> **Partner:** BLEN Consult  
+> **Code License:** Apache 2.0 · **Documentation License:** CC-BY 4.0
 
-  <h1>Built with AI Studio</h2>
+A centralized, modular AI-enabled business operations platform that moves BLEN Consult's routine enquiry handling, lead qualification, consultation scheduling, follow-ups, and client records off the founder's desk — while keeping humans in charge of sensitive decisions.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Live Architecture (Option A — Unified TypeScript Stack)
 
-</div>
+Aligned with the four-layer modular architecture in the approved ATF proposal (see [`docs/ADR-001-architecture.md`](./docs/ADR-001-architecture.md) for the transparent decision record):
+
+| Layer | Technology | Responsibility |
+| :--- | :--- | :--- |
+| **1. Dashboard & UI** | React 19, TypeScript, Tailwind CSS v4 | 9-view control workspace matching the BLEN Consult Operations design (`Overview`, `Inbox`, `Clients`, `Consultations`, `Follow-ups`, `Knowledge Base`, `Automations`, `Reports`, `Settings`) plus first-run Founder Setup & Sign-In gate. |
+| **2. AI & Agent Orchestration** | `@langchain/langgraph`, `@google/genai` (`gemini-helium`, `gemini-embedding-2`) | Stateful 7-step client journey graph, intent classification, structured extraction, RAG grounding over approved docs only, confidence escalation, and human-in-the-loop approval routing controlled by the **Autonomy Dial**. |
+| **3. Automation & Integration** | Express (Node.js 22), Zod, RBAC auth middleware, deterministic tool layer | Controlled tool execution (AI never touches DB or calendar directly), live slot availability checking, unique active-slot DB index, follow-up stop rules (**max 2 unanswered messages**, immediate stop on reply/booking/opt-out), and immutable audit logging. |
+| **4. Data & Knowledge** | **Neon PostgreSQL + `pgvector`** (parameterized SQL via `pg`) | **12 normalized relational tables**: `users`, `sessions`, `clients`, `enquiries`, `consultations`, `follow_ups`, `knowledge_docs` (768-dim `vector` cosine search + `embedding_json` fallback), `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, and `baseline_metrics`. *(Falls back to an **empty** local JSON store `.data/blen-normalized.json` only if `DATABASE_URL` is unset.)* |
+
+---
+
+## Project Status (Living Tracker)
+
+- [x] Proposal reviewed & evaluation audit mapped (86.7% → 100% plan)
+- [x] Architecture Decision Record (`ADR-001`) documenting Option A + Neon PostgreSQL
+- [x] Living documentation suite created (`README.md`, `docs/*`) & Apache 2.0 license (`LICENSE`)
+- [x] **Zero-Mock Policy Enforced:** Removed all auto-seeded operational rows (`server/seed.ts`), hardcoded KPI deltas, fake timestamps, fabricated fallback percentages, and sample quick-fills. All KPIs show `—` until real records exist. The 60-enquiry benchmark lives strictly inside the evaluator (`server/eval-scenarios.ts`) per Proposal §11.2.
+- [x] **Normalized Neon PostgreSQL + `pgvector` Schema:** Upgraded from single JSONB snapshot to 12 normalized relational tables with parameterized SQL, partial unique index preventing double bookings `(date, time) WHERE status <> 'cancelled'`, and native `pgvector` cosine search.
+- [x] **Authentication, RBAC & Public Intake (`founder` vs `staff`):** Added one-time first-run Founder Setup (`POST /api/auth/setup`, locked once 1+ user exists), `scrypt` password hashing with random salt + `timingSafeEqual`, SHA-256 hashed opaque bearer tokens stored in Postgres `sessions` and held in React memory only (never `localStorage`/`sessionStorage`), public client-facing enquiry form at **`/enquire`** (`GET /api/public/info` + rate-limited `POST /api/public/enquiries`), and Founder-only staff/knowledge/settings/baseline/export/purge endpoints.
+- [ ] Milestone 1–4 External Fieldwork — BLEN founder discovery interview, real BLEN knowledge base upload, baseline confirmation, and ≥12 real-user UAT *(pending partner schedule; templates ready in `docs/`)*
+
+---
+
+## Core Safeguards (Responsible AI, Security & NDPA 2023)
+
+- **Zero-Mock Operational Integrity:** Database starts completely empty (only neutral config defaults exist). No fabricated sample clients, enquiries, KPIs, or default login credentials.
+- **Role-Based Access Control (RBAC):** `founder` manages team accounts, approves/indexes knowledge documents, resolves pricing exceptions/complaints/security escalations, updates governance settings & baseline targets, exports records, and purges partner data. `staff` handles routine enquiries, clients, consultations, follow-ups, and approved RAG queries.
+- **Strict AI vs. Deterministic Boundary:** Calendar availability, DB writes, permissions, follow-up caps, and state transitions run in deterministic TypeScript code — never delegated to an LLM.
+- **Autonomy Dial & Explicit AI Disclosure:** Founder controls live graph routing across `Draft Only`, `Balanced`, and `High Autonomy`, with configurable AI disclosure appended to drafted replies.
+- **Prompt-Injection Defense & Approved-Only RAG:** Incoming enquiries and retrieved documents are fenced as untrusted data; only `approval_status = 'approved'` documents are retrieved and cited.
+- **Follow-Up Stop Rules:** Maximum of 2 unanswered follow-ups, immediate stop on reply or conversion, and strict **Do Not Contact** opt-out enforcement.
+- **NDPA 2023 Data Governance:** Consent notice on enquiry capture, data minimisation, configurable retention window, Bearer-authenticated JSON export, and one-click partner data purge (preserving login accounts).
+
+---
+
+## Environment Variables
+
+Copy `.env.example` and configure via your environment or Secrets panel (never commit secrets):
+
+| Variable | Purpose | Required |
+| :--- | :--- | :--- |
+| `GEMINI_API_KEY` | Server-side Gemini API key (`gemini-helium` & `gemini-embedding-2`) | For live AI & embeddings |
+| `DATABASE_URL` | **Neon PostgreSQL** connection string (`sslmode=require`, `pgvector` enabled) | For Neon persistence |
+| `APP_URL` | Public URL of the deployed app | Optional |
+| `DATA_RETENTION_DAYS` | Retention period for operational records (default `365`) | Optional |
+
+> **Security Note:** Never expose `GEMINI_API_KEY` or `DATABASE_URL` in frontend bundles. All AI, authentication, and database calls happen exclusively in Express server routes.
+
+---
+
+## Quick Start
+
+```bash
+cp .env.example .env   # Add DATABASE_URL (Neon) and GEMINI_API_KEY
+npm install
+npm run dev            # Start Express + Vite on http://localhost:3000
+```
+
+Other scripts:
+
+```bash
+npm run test           # Run deterministic domain & stop-rule unit tests
+npm run lint           # Type-check with TypeScript
+npm run build          # Build Vite client (dist/) and bundle server.js
+NODE_ENV=production npm start
+```
+
+See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for Neon PostgreSQL + `pgvector` bootstrap and production checks.
+
+---
+
+## Related Documentation
+
+- [`SUBMISSION_READINESS.md`](./SUBMISSION_READINESS.md) — ATF Final MVP submission tracker (21 Mar 2027 deadline, MP4 script, slide outline, Apache 2.0 gate)
+- [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Build sequence and remaining Dec 2026 – Mar 2027 milestones
+- [`docs/ADR-001-architecture.md`](./docs/ADR-001-architecture.md) — Why unified TypeScript + `@langchain/langgraph` + Neon PostgreSQL aligns with the approved proposal
+- [`docs/API.md`](./docs/API.md) — Public, authenticated, and Founder-only Express API reference
+- [`docs/SECURITY.md`](./docs/SECURITY.md) — Auth/RBAC, `scrypt`, parameterized SQL, Responsible AI, and NDPA 2023 controls
+- [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) — Local installation, environment setup, Neon bootstrap, and production deployment
+- [`docs/MILESTONES_AND_EVALUATION.md`](./docs/MILESTONES_AND_EVALUATION.md) — Cleaned ATF milestones & 86.7% → 100% evaluation closure tracker
+- [`docs/DISCOVERY_AND_BASELINE.md`](./docs/DISCOVERY_AND_BASELINE.md) — BLEN Consult discovery checklist & KPI baseline capture table
+- [`docs/TEAM_DELIVERABLES.md`](./docs/TEAM_DELIVERABLES.md) — Weekly hours & deliverables for all 5 Frontier Titans members
+- [`docs/AI_EVALUATION.md`](./docs/AI_EVALUATION.md) — 60-enquiry evaluation benchmark rubric, edge cases & honest Zero-Mock note
+- [`LICENSE`](./LICENSE) & [`NOTICE`](./NOTICE) — Full Apache License 2.0 text, CC-BY 4.0 docs notice, and verified dependency license audit
+

@@ -1,0 +1,1201 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { createServer as createViteServer } from 'vite';
+import {
+  extractBearerToken,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  verifyPassword,
+} from './server/auth';
+import {
+  addAuditEvent,
+  countUsers,
+  createSession,
+  createUser,
+  deleteSession,
+  deleteUserById,
+  findUserByEmail,
+  getDatabaseStatus,
+  getUserBySessionHash,
+  initDatabase,
+  insertConsultation,
+  insertEnquiry,
+  insertEvaluationRun,
+  insertFollowUp,
+  insertWorkflowRun,
+  listUsers,
+  loadWorkspaceData,
+  purgePartnerData,
+  saveBaseline,
+  saveSettings,
+  stopOpenFollowUpsForClient,
+  updateConsultationStatus,
+  updateEnquiry,
+  updateFollowUp,
+  upsertClient,
+  upsertKnowledgeDoc,
+  vectorSearchApprovedDocs,
+} from './server/db';
+import { EVALUATION_SCENARIOS } from './server/eval-scenarios';
+import { runSixtyEnquiryEvaluation } from './server/evaluator';
+import {
+  answerAssistantWithGemini,
+  generateTextEmbedding,
+  isGeminiConfigured,
+} from './server/gemini';
+import { runEnquiryWorkflow } from './server/graph';
+import {
+  computeDashboardMetrics,
+  evaluateFollowUpRule,
+  getAvailableSlotsForDate,
+  isSlotAvailable,
+  retrieveApprovedDocs,
+} from './src/lib/domain';
+import type { AssistantReply, AuthUser, Citation, UserRole, WorkspacePayload } from './src/types';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthUser;
+      sessionTokenHash?: string;
+    }
+  }
+}
+
+const setupSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(160),
+  password: z.string().min(8).max(128),
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email().max(160),
+  password: z.string().min(1).max(128),
+});
+
+const createStaffSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(160),
+  password: z.string().min(8).max(128),
+  role: z.enum(['founder', 'staff']).default('staff'),
+});
+
+const enquirySchema = z.object({
+  clientName: z.string().trim().min(2).max(120),
+  clientEmail: z.string().trim().email().max(160),
+  company: z.string().trim().max(120).optional(),
+  channel: z.enum(['website_form', 'email', 'manual_entry']).default('website_form'),
+  subject: z.string().trim().min(2).max(200),
+  message: z.string().trim().min(2).max(3000),
+  consentGiven: z.boolean().refine((v) => v === true, {
+    message: 'NDPA 2023 consent notice confirmation is required.',
+  }),
+});
+
+const reviewActionSchema = z.object({
+  action: z.enum(['approve_send', 'take_over', 'reject', 'escalate']),
+  replyText: z.string().trim().max(4000).optional(),
+});
+
+const consultationCreateSchema = z.object({
+  clientId: z.string().trim().min(1).optional(),
+  clientName: z.string().trim().min(2).max(120),
+  clientEmail: z.string().trim().email().max(160),
+  title: z.string().trim().min(2).max(140),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  time: z.string().regex(/^\d{2}:\d{2}$/),
+  durationMinutes: z.number().int().min(15).max(180).default(45),
+  bookedAutomatically: z.boolean().default(false),
+  notes: z.string().trim().max(500).optional(),
+});
+
+const knowledgeDocSchema = z.object({
+  title: z.string().trim().min(3).max(160),
+  source: z.string().trim().min(2).max(120),
+  category: z.string().trim().min(2).max(60),
+  owner: z.string().trim().min(2).max(80),
+  version: z.string().trim().min(1).max(30),
+  approvalStatus: z.enum(['approved', 'draft', 'outdated']).default('draft'),
+  accessLevel: z.enum(['public', 'internal', 'founder_only']).default('internal'),
+  content: z.string().trim().min(15).max(8000),
+});
+
+const settingsPatchSchema = z.object({
+  autonomyLevel: z.enum(['draft_only', 'balanced', 'high_autonomy']).optional(),
+  aiDisclosureEnabled: z.boolean().optional(),
+  aiDisclosureText: z.string().trim().max(400).optional(),
+  dataRetentionDays: z.number().int().min(30).max(3650).optional(),
+  ndpaNoticeText: z.string().trim().max(800).optional(),
+  emailSenderName: z.string().trim().max(120).optional(),
+  workingHoursStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  workingHoursEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+});
+
+const baselinePatchSchema = z.object({
+  firstResponseMinutes: z.number().min(0).max(10080).nullable().optional(),
+  pctRepliesUnder5Min: z.number().min(0).max(100).nullable().optional(),
+  pctBookingsWithoutManualSteps: z.number().min(0).max(100).nullable().optional(),
+  founderAdminHoursPerWeek: z.number().min(0).max(168).nullable().optional(),
+  kbAnswerAccuracyPct: z.number().min(0).max(100).nullable().optional(),
+  validatedWithFounder: z.boolean().optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+const assistantQuerySchema = z.object({
+  question: z.string().trim().min(2).max(1000),
+});
+
+async function requireAuth(req: Request, res: Response, next: NextFunction) {
+  try {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const tokenHash = hashSessionToken(token);
+    const user = await getUserBySessionHash(tokenHash);
+    if (!user) {
+      return res.status(401).json({ error: 'Session expired or invalid.' });
+    }
+    req.user = user;
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    console.error('Auth verification error:', (err as Error)?.message);
+    return res.status(500).json({ error: 'Authentication check failed.' });
+  }
+}
+
+function requireRole(role: UserRole) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (req.user.role !== role) {
+      return res.status(403).json({ error: 'Founder / Admin permission is required for this action.' });
+    }
+    next();
+  };
+}
+
+async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePayload> {
+  const data = await loadWorkspaceData();
+  const dbStatus = getDatabaseStatus();
+  const visibleDocs =
+    currentUser.role === 'founder'
+      ? data.knowledgeDocs
+      : data.knowledgeDocs.filter((d) => d.accessLevel !== 'founder_only');
+  const approvedDocsCount = data.knowledgeDocs.filter((d) => d.approvalStatus === 'approved').length;
+  const users = currentUser.role === 'founder' ? await listUsers() : [currentUser];
+
+  const metrics = computeDashboardMetrics({
+    clients: data.clients,
+    enquiries: data.enquiries,
+    consultations: data.consultations,
+    followUps: data.followUps,
+    workflowRuns: data.workflowRuns,
+    businessDate: data.settings.businessDate,
+    latestKbAccuracyPct: data.latestEvaluation?.groundedAnswerRate ?? null,
+    founderAdminBaselineHours: data.baseline.founderAdminHoursPerWeek,
+  });
+
+  return {
+    currentUser,
+    users,
+    clients: data.clients,
+    enquiries: data.enquiries,
+    consultations: data.consultations,
+    followUps: data.followUps,
+    knowledgeDocs: visibleDocs.map(({ embedding: _emb, ...rest }) => rest),
+    workflowRuns: data.workflowRuns,
+    auditEvents: data.auditEvents,
+    evalScenarios: EVALUATION_SCENARIOS,
+    latestEvaluation: data.latestEvaluation,
+    baseline: data.baseline,
+    settings: data.settings,
+    health: {
+      databaseMode: dbStatus.databaseMode,
+      pgvectorEnabled: dbStatus.pgvectorEnabled,
+      geminiConfigured: isGeminiConfigured(),
+      emailConfigured: Boolean(process.env.EMAIL_API_KEY?.trim()),
+      calendarMode: process.env.CALENDAR_PROVIDER_URL?.trim() ? 'external_connected' : 'internal_live',
+      approvedDocsCount,
+      totalDocsCount: data.knowledgeDocs.length,
+      workflowEngine: 'langgraph_ready',
+    },
+    metrics,
+  };
+}
+
+async function handleEnquirySubmission(
+  input: z.infer<typeof enquirySchema>,
+  actorLabel: string
+) {
+  const data = await loadWorkspaceData();
+  const result = await runEnquiryWorkflow({
+    ...input,
+    existingClients: data.clients,
+    existingEnquiries: data.enquiries,
+    existingConsultations: data.consultations,
+    knowledgeDocs: data.knowledgeDocs,
+    settings: data.settings,
+  });
+
+  await upsertClient(result.client);
+  await insertEnquiry(result.enquiry);
+  await insertWorkflowRun(result.workflowRun);
+
+  if (result.optedOutClientId) {
+    await stopOpenFollowUpsForClient(
+      result.optedOutClientId,
+      'stopped_optout',
+      'Contact opted out. Automated outreach permanently stopped.'
+    );
+  } else if (
+    result.enquiry.category === 'consultation_booking' &&
+    result.enquiry.status === 'auto_handled'
+  ) {
+    await insertFollowUp({
+      id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      clientId: result.client.id,
+      clientName: result.client.name,
+      clientEmail: result.client.email,
+      enquiryId: result.enquiry.id,
+      subject: `Follow-up on consultation slots for ${result.client.name}`,
+      draftMessage: `Hi ${result.client.name}, checking in on the open consultation slots we shared. Let us know which time suits you best.`,
+      dueDate: data.settings.businessDate,
+      unansweredCount: 0,
+      maxAttempts: 2,
+      status: 'scheduled',
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  await addAuditEvent({
+    actor: actorLabel,
+    action: result.workflowRun.outcome,
+    entityType: 'enquiry',
+    entityId: result.enquiry.id,
+    summary: `${result.enquiry.reasonBadge}: ${result.enquiry.clientName}`,
+  });
+
+  return result;
+}
+
+async function startServer() {
+  await initDatabase();
+
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  // Baseline security headers (avoid X-Frame-Options because preview runs in an iframe)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Public health endpoint (no sensitive records exposed)
+  app.get('/api/health', async (_req, res) => {
+    const dbStatus = getDatabaseStatus();
+    const userCount = await countUsers();
+    res.json({
+      ok: true,
+      databaseMode: dbStatus.databaseMode,
+      pgvectorEnabled: dbStatus.pgvectorEnabled,
+      geminiConfigured: isGeminiConfigured(),
+      workflowEngine: 'langgraph_ready',
+      needsSetup: userCount === 0,
+    });
+  });
+
+  // Auth status check (checks whether first-run Founder Setup is needed or bearer token is valid)
+  app.get('/api/auth/status', async (req, res) => {
+    try {
+      const userCount = await countUsers();
+      let user: AuthUser | null = null;
+      const token = extractBearerToken(req.headers.authorization);
+      if (token) {
+        user = await getUserBySessionHash(hashSessionToken(token));
+      }
+      res.json({
+        needsSetup: userCount === 0,
+        user,
+      });
+    } catch (err) {
+      console.error('Auth status error:', (err as Error)?.message);
+      res.status(500).json({ error: 'Unable to check authentication status.' });
+    }
+  });
+
+  // First-run Founder claim/setup (permanently locked once 1+ user exists)
+  app.post('/api/auth/setup', async (req, res) => {
+    const parsed = setupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid setup details.' });
+    }
+
+    try {
+      const existingCount = await countUsers();
+      if (existingCount > 0) {
+        return res.status(409).json({
+          error: 'Founder account is already configured. Please sign in instead.',
+        });
+      }
+
+      const passwordHash = hashPassword(parsed.data.password);
+      const user = await createUser({
+        fullName: parsed.data.fullName,
+        email: parsed.data.email,
+        role: 'founder',
+        passwordHash,
+      });
+
+      const session = generateSessionToken();
+      await createSession(session.tokenHash, user.id);
+
+      await addAuditEvent({
+        actor: user.fullName,
+        action: 'founder_account_created',
+        entityType: 'settings',
+        entityId: user.id,
+        summary: `Initial Founder / Admin account configured (${user.email})`,
+      });
+
+      return res.status(201).json({
+        token: session.rawToken,
+        user,
+        workspace: await buildWorkspacePayload(user),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error)?.message ?? 'Setup failed.' });
+    }
+  });
+
+  // Password sign-in
+  app.post('/api/auth/login', async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please enter a valid email and password.' });
+    }
+
+    try {
+      const userRecord = await findUserByEmail(parsed.data.email);
+      if (!userRecord || !verifyPassword(parsed.data.password, userRecord.passwordHash)) {
+        return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+
+      const session = generateSessionToken();
+      await createSession(session.tokenHash, userRecord.id);
+
+      const user: AuthUser = {
+        id: userRecord.id,
+        email: userRecord.email,
+        fullName: userRecord.fullName,
+        role: userRecord.role,
+        createdAt: userRecord.createdAt,
+      };
+
+      return res.json({
+        token: session.rawToken,
+        user,
+        workspace: await buildWorkspacePayload(user),
+      });
+    } catch (err) {
+      console.error('Login error:', (err as Error)?.message);
+      return res.status(500).json({ error: 'Sign-in failed.' });
+    }
+  });
+
+  // Public metadata for the client-facing /enquire form (non-sensitive settings only)
+  app.get('/api/public/info', async (_req, res) => {
+    try {
+      const data = await loadWorkspaceData();
+      return res.json({
+        senderName: data.settings.emailSenderName,
+        workingHoursStart: data.settings.workingHoursStart,
+        workingHoursEnd: data.settings.workingHoursEnd,
+        ndpaNoticeText: data.settings.ndpaNoticeText,
+        aiDisclosureEnabled: data.settings.aiDisclosureEnabled,
+        aiDisclosureText: data.settings.aiDisclosureText,
+      });
+    } catch (err) {
+      console.error('Public info error:', (err as Error)?.message);
+      return res.status(500).json({ error: 'Unable to load form details.' });
+    }
+  });
+
+  // Lightweight per-IP sliding window limit for unauthenticated enquiry submissions
+  const publicEnquiryHits = new Map<string, number[]>();
+  const PUBLIC_ENQUIRY_WINDOW_MS = 15 * 60 * 1000;
+  const PUBLIC_ENQUIRY_MAX = 20;
+
+  // Public web-form enquiry intake (NDPA consent required, executes LangGraph workflow)
+  app.post('/api/public/enquiries', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (publicEnquiryHits.get(clientIp) ?? []).filter(
+      (ts) => now - ts < PUBLIC_ENQUIRY_WINDOW_MS
+    );
+    if (recent.length >= PUBLIC_ENQUIRY_MAX) {
+      return res.status(429).json({
+        error: 'Too many submissions from this connection. Please wait a few minutes and try again.',
+      });
+    }
+    recent.push(now);
+    publicEnquiryHits.set(clientIp, recent);
+
+    const parsed = enquirySchema.safeParse({ ...req.body, channel: 'website_form' });
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid enquiry input.' });
+    }
+
+    try {
+      const result = await handleEnquirySubmission(parsed.data, 'Public Web Form');
+      const referenceCode = `BLEN-${result.enquiry.id.slice(-6).toUpperCase()}`;
+      return res.status(201).json({
+        received: true,
+        enquiryId: result.enquiry.id,
+        referenceCode,
+        status: result.enquiry.status,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error)?.message ?? 'Unable to record enquiry.' });
+    }
+  });
+
+  // ==========================================================================
+  // Protected Routes (Require valid Bearer session token)
+  // ==========================================================================
+
+  app.post('/api/auth/logout', requireAuth, async (req, res) => {
+    if (req.sessionTokenHash) {
+      await deleteSession(req.sessionTokenHash);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/workspace', requireAuth, async (req, res) => {
+    try {
+      const payload = await buildWorkspacePayload(req.user!);
+      res.json(payload);
+    } catch (err) {
+      console.error('Workspace load error:', (err as Error)?.message);
+      res.status(500).json({ error: 'Failed to load workspace data.' });
+    }
+  });
+
+  // Founder-only Team & Access (RBAC user management)
+  app.get('/api/users', requireAuth, requireRole('founder'), async (_req, res) => {
+    res.json({ users: await listUsers() });
+  });
+
+  app.post('/api/users', requireAuth, requireRole('founder'), async (req, res) => {
+    const parsed = createStaffSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid user details.' });
+    }
+
+    try {
+      const user = await createUser({
+        fullName: parsed.data.fullName,
+        email: parsed.data.email,
+        role: parsed.data.role,
+        passwordHash: hashPassword(parsed.data.password),
+      });
+
+      await addAuditEvent({
+        actor: req.user!.fullName,
+        action: 'user_created',
+        entityType: 'settings',
+        entityId: user.id,
+        summary: `Added ${user.role} account for ${user.fullName} (${user.email})`,
+      });
+
+      return res.status(201).json({
+        user,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
+    } catch (err) {
+      const pgErr = err as { code?: string; message?: string };
+      if (pgErr.code === '23505') {
+        return res.status(409).json({ error: 'An account with that email already exists.' });
+      }
+      return res.status(500).json({ error: pgErr.message ?? 'Could not create user.' });
+    }
+  });
+
+  app.delete('/api/users/:id', requireAuth, requireRole('founder'), async (req, res) => {
+    if (req.params.id === req.user!.id) {
+      return res.status(400).json({ error: 'You cannot delete your own active account.' });
+    }
+
+    const removed = await deleteUserById(req.params.id);
+    if (!removed) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'user_removed',
+      entityType: 'settings',
+      entityId: req.params.id,
+      summary: `Removed team member account (${req.params.id})`,
+    });
+
+    return res.json({ workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Submit enquiry internally -> executes real @langchain/langgraph 7-step workflow
+  app.post('/api/enquiries', requireAuth, async (req, res) => {
+    const parsed = enquirySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid enquiry input.' });
+    }
+
+    try {
+      const result = await handleEnquirySubmission(parsed.data, `LangGraph (${req.user!.fullName})`);
+      return res.status(201).json({
+        enquiry: result.enquiry,
+        workflowRun: result.workflowRun,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error)?.message ?? 'Workflow execution failed.' });
+    }
+  });
+
+  // Review / approve / take over / reject / escalate (sensitive categories require founder role)
+  app.post('/api/enquiries/:id/action', requireAuth, async (req, res) => {
+    const parsed = reviewActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid action.' });
+    }
+
+    const data = await loadWorkspaceData();
+    const enquiry = data.enquiries.find((e) => e.id === req.params.id);
+    if (!enquiry) return res.status(404).json({ error: 'Enquiry not found.' });
+
+    const sensitiveCategory =
+      enquiry.category === 'pricing_exception' ||
+      enquiry.category === 'complaint' ||
+      enquiry.category === 'prompt_injection';
+
+    if (sensitiveCategory && req.user!.role !== 'founder' && parsed.data.action !== 'escalate') {
+      return res.status(403).json({
+        error: 'Only the Founder / Admin can approve, reject, or take over sensitive exceptions.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const { action, replyText } = parsed.data;
+
+    if (action === 'approve_send') {
+      enquiry.status = 'approved_sent';
+      enquiry.handledBy = 'human_approved';
+      enquiry.finalReply = replyText?.trim() || enquiry.draftReply;
+      enquiry.firstResponseAt = enquiry.firstResponseAt ?? now;
+      enquiry.resolvedAt = now;
+    } else if (action === 'take_over') {
+      enquiry.status = 'taken_over';
+      enquiry.handledBy = 'human_takeover';
+      enquiry.finalReply = replyText?.trim() || `${req.user!.fullName} took over this conversation directly.`;
+      enquiry.firstResponseAt = enquiry.firstResponseAt ?? now;
+      enquiry.resolvedAt = now;
+    } else if (action === 'reject') {
+      enquiry.status = 'rejected';
+      enquiry.handledBy = 'human_takeover';
+      enquiry.resolvedAt = now;
+    } else if (action === 'escalate') {
+      enquiry.status = 'escalated';
+      enquiry.handledBy = 'pending';
+    }
+
+    await updateEnquiry(enquiry);
+
+    const actionLabels: Record<typeof action, string> = {
+      approve_send: `${req.user!.fullName} approved & sent reply to ${enquiry.clientName}`,
+      take_over: `${req.user!.fullName} took over ${enquiry.clientName}`,
+      reject: `${req.user!.fullName} rejected draft for ${enquiry.clientName}`,
+      escalate: `${req.user!.fullName} escalated ${enquiry.clientName} for Founder review`,
+    };
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action,
+      entityType: 'enquiry',
+      entityId: enquiry.id,
+      summary: actionLabels[action],
+    });
+
+    return res.json({ enquiry, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Update client opt-out or stage
+  app.patch('/api/clients/:id', requireAuth, async (req, res) => {
+    const schema = z.object({
+      optedOut: z.boolean().optional(),
+      stage: z
+        .enum(['new_enquiry', 'qualified', 'consultation_booked', 'awaiting_followup', 'active_client', 'opted_out'])
+        .optional(),
+      notes: z.string().trim().max(1000).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid client update.' });
+    }
+
+    const data = await loadWorkspaceData();
+    const client = data.clients.find((c) => c.id === req.params.id);
+    if (!client) return res.status(404).json({ error: 'Client not found.' });
+
+    if (typeof parsed.data.optedOut === 'boolean') {
+      client.optedOut = parsed.data.optedOut;
+      if (parsed.data.optedOut) {
+        client.optedOutAt = new Date().toISOString();
+        client.stage = 'opted_out';
+        await stopOpenFollowUpsForClient(
+          client.id,
+          'stopped_optout',
+          'Contact opted out. Automated outreach permanently stopped.'
+        );
+      }
+    }
+    if (parsed.data.stage && !client.optedOut) {
+      client.stage = parsed.data.stage;
+    }
+    if (typeof parsed.data.notes === 'string') {
+      client.notes = parsed.data.notes;
+    }
+    client.updatedAt = new Date().toISOString();
+    await upsertClient(client);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: parsed.data.optedOut ? 'client_opted_out' : 'client_updated',
+      entityType: 'client',
+      entityId: client.id,
+      summary: parsed.data.optedOut
+        ? `Suppressed all automated outreach for ${client.name}`
+        : `Updated CRM profile for ${client.name}`,
+    });
+
+    return res.json({ client, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Deterministic live calendar availability check
+  app.get('/api/consultations/availability', requireAuth, async (req, res) => {
+    const data = await loadWorkspaceData();
+    const date =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : data.settings.businessDate;
+    const availableSlots = getAvailableSlotsForDate(date, data.consultations);
+    res.json({ date, availableSlots });
+  });
+
+  // Book consultation (blocks double booking deterministically + DB unique index)
+  app.post('/api/consultations', requireAuth, async (req, res) => {
+    const parsed = consultationCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid booking input.' });
+    }
+
+    const data = await loadWorkspaceData();
+    const { date, time } = parsed.data;
+    if (!isSlotAvailable(date, time, data.consultations)) {
+      return res.status(409).json({
+        error: `Slot ${date} at ${time} is already booked. Please choose another available time.`,
+      });
+    }
+
+    let client = data.clients.find(
+      (c) =>
+        (parsed.data.clientId && c.id === parsed.data.clientId) ||
+        c.email.toLowerCase() === parsed.data.clientEmail.toLowerCase()
+    );
+
+    const now = new Date().toISOString();
+    if (!client) {
+      client = {
+        id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: parsed.data.clientName,
+        email: parsed.data.clientEmail.toLowerCase(),
+        company: 'Consultation Booking',
+        stage: 'consultation_booked',
+        interest: parsed.data.title,
+        consentGiven: true,
+        consentTimestamp: now,
+        optedOut: false,
+        sourceChannel: 'manual_entry',
+        createdAt: now,
+        updatedAt: now,
+        notes: parsed.data.notes ?? '',
+      };
+    } else if (!client.optedOut) {
+      client.stage = 'consultation_booked';
+      client.updatedAt = now;
+    }
+    await upsertClient(client);
+
+    const consultation = {
+      id: `con-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      clientId: client.id,
+      clientName: client.name,
+      clientEmail: client.email,
+      title: parsed.data.title,
+      date,
+      time,
+      durationMinutes: parsed.data.durationMinutes,
+      status: date === data.settings.businessDate ? ('on_track' as const) : ('confirmed' as const),
+      bookedAutomatically: parsed.data.bookedAutomatically,
+      reminderSent: true,
+      notes: parsed.data.notes,
+      createdAt: now,
+    };
+
+    try {
+      await insertConsultation(consultation);
+    } catch (err) {
+      const pgErr = err as { code?: string };
+      if (pgErr.code === '23505') {
+        return res.status(409).json({
+          error: `Slot ${date} at ${time} was just booked by someone else. Please pick another time.`,
+        });
+      }
+      throw err;
+    }
+
+    await stopOpenFollowUpsForClient(
+      client.id,
+      'stopped_converted',
+      'Consultation booked. Automated follow-up stopped.'
+    );
+
+    await addAuditEvent({
+      actor: parsed.data.bookedAutomatically ? 'Calendar Engine' : req.user!.fullName,
+      action: 'consultation_booked',
+      entityType: 'consultation',
+      entityId: consultation.id,
+      summary: `Booked ${consultation.title} for ${client.name} (${date} ${time})`,
+    });
+
+    return res.status(201).json({
+      consultation,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
+  });
+
+  app.patch('/api/consultations/:id', requireAuth, async (req, res) => {
+    const schema = z.object({
+      status: z.enum(['on_track', 'upcoming', 'confirmed', 'completed', 'cancelled']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid status.' });
+
+    const updated = await updateConsultationStatus(req.params.id, parsed.data.status);
+    if (!updated) return res.status(404).json({ error: 'Consultation not found.' });
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'consultation_status_updated',
+      entityType: 'consultation',
+      entityId: updated.id,
+      summary: `Updated ${updated.clientName} consultation status to ${updated.status}`,
+    });
+
+    return res.json({ consultation: updated, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Follow-up stop-rule actions
+  app.post('/api/followups/:id/action', requireAuth, async (req, res) => {
+    const schema = z.object({
+      action: z.enum(['send', 'mark_replied', 'opt_out']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid follow-up action.' });
+
+    const data = await loadWorkspaceData();
+    const fu = data.followUps.find((f) => f.id === req.params.id);
+    if (!fu) return res.status(404).json({ error: 'Follow-up not found.' });
+    const client = data.clients.find((c) => c.id === fu.clientId);
+
+    const rule = evaluateFollowUpRule({
+      followUp: fu,
+      clientOptedOut: Boolean(client?.optedOut) || parsed.data.action === 'opt_out',
+      clientReplied: parsed.data.action === 'mark_replied',
+      clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
+    });
+
+    if (parsed.data.action === 'opt_out' && client) {
+      client.optedOut = true;
+      client.optedOutAt = new Date().toISOString();
+      client.stage = 'opted_out';
+      client.updatedAt = new Date().toISOString();
+      await upsertClient(client);
+    }
+
+    if (parsed.data.action === 'send') {
+      if (!rule.canSend) {
+        fu.status = rule.nextStatus;
+        fu.stopReason = rule.reason;
+      } else {
+        fu.unansweredCount += 1;
+        fu.lastSentAt = new Date().toISOString();
+        fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
+        fu.stopReason =
+          fu.unansweredCount >= fu.maxAttempts
+            ? 'Reached max of 2 unanswered messages. Further automated outreach stopped.'
+            : undefined;
+      }
+    } else {
+      fu.status = rule.nextStatus;
+      fu.stopReason = rule.reason;
+    }
+
+    await updateFollowUp(fu);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: `followup_${parsed.data.action}`,
+      entityType: 'followup',
+      entityId: fu.id,
+      summary: `${fu.clientName}: ${rule.reason}`,
+    });
+
+    return res.json({ followUp: fu, rule, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Run deterministic follow-up scheduler tick
+  app.post('/api/followups/tick', requireAuth, async (req, res) => {
+    const data = await loadWorkspaceData();
+    let processed = 0;
+    let stopped = 0;
+    let sent = 0;
+
+    for (const fu of data.followUps) {
+      if (fu.status !== 'due') continue;
+      processed += 1;
+      const client = data.clients.find((c) => c.id === fu.clientId);
+      const rule = evaluateFollowUpRule({
+        followUp: fu,
+        clientOptedOut: Boolean(client?.optedOut),
+        clientReplied: false,
+        clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
+      });
+      if (!rule.canSend) {
+        fu.status = rule.nextStatus;
+        fu.stopReason = rule.reason;
+        stopped += 1;
+      } else {
+        fu.unansweredCount += 1;
+        fu.lastSentAt = new Date().toISOString();
+        fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
+        if (fu.unansweredCount >= fu.maxAttempts) {
+          fu.stopReason = 'Stopped after 2 unanswered follow-up messages per policy.';
+        }
+        sent += 1;
+      }
+      await updateFollowUp(fu);
+    }
+
+    await addAuditEvent({
+      actor: `Follow-up Scheduler (${req.user!.fullName})`,
+      action: 'scheduler_tick',
+      entityType: 'followup',
+      entityId: 'batch',
+      summary: `Scheduler processed ${processed} due follow-up(s): ${sent} sent, ${stopped} stopped by rules`,
+    });
+
+    return res.json({ processed, sent, stopped, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Knowledge Base CRUD (Founder-only mutations; staff can read)
+  app.post('/api/knowledge', requireAuth, requireRole('founder'), async (req, res) => {
+    const parsed = knowledgeDocSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid document payload.' });
+    }
+
+    const embedding =
+      parsed.data.approvalStatus === 'approved'
+        ? (await generateTextEmbedding(`${parsed.data.title} ${parsed.data.content}`)) ?? undefined
+        : undefined;
+
+    const doc = {
+      id: `kb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      ...parsed.data,
+      updatedAt: new Date().toISOString(),
+      embedding,
+    };
+    await upsertKnowledgeDoc(doc);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'knowledge_doc_added',
+      entityType: 'knowledge',
+      entityId: doc.id,
+      summary: `Added document "${doc.title}" (${doc.approvalStatus})`,
+    });
+
+    return res.status(201).json({ doc, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  app.patch('/api/knowledge/:id', requireAuth, requireRole('founder'), async (req, res) => {
+    const schema = z.object({
+      approvalStatus: z.enum(['approved', 'draft', 'outdated']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid approval status.' });
+
+    const data = await loadWorkspaceData();
+    const doc = data.knowledgeDocs.find((d) => d.id === req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Document not found.' });
+
+    doc.approvalStatus = parsed.data.approvalStatus;
+    doc.updatedAt = new Date().toISOString();
+    if (doc.approvalStatus === 'approved' && !doc.embedding) {
+      doc.embedding = (await generateTextEmbedding(`${doc.title} ${doc.content}`)) ?? undefined;
+    }
+    await upsertKnowledgeDoc(doc);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'knowledge_status_changed',
+      entityType: 'knowledge',
+      entityId: doc.id,
+      summary: `Marked "${doc.title}" as ${doc.approvalStatus}`,
+    });
+
+    return res.json({ doc, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Grounded Business Knowledge Assistant (RAG — approved docs only, uses pgvector when active)
+  app.post('/api/assistant/ask', requireAuth, async (req, res) => {
+    const parsed = assistantQuerySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please enter a question.' });
+    }
+
+    const data = await loadWorkspaceData();
+    const allowedDocs =
+      req.user!.role === 'founder'
+        ? data.knowledgeDocs
+        : data.knowledgeDocs.filter((d) => d.accessLevel !== 'founder_only');
+    const question = parsed.data.question;
+    const queryEmbedding = await generateTextEmbedding(question);
+
+    let citations: Citation[] = [];
+    if (queryEmbedding) {
+      const vecHits = await vectorSearchApprovedDocs(queryEmbedding, 3);
+      citations = vecHits
+        .filter((h) => req.user!.role === 'founder' || h.doc.accessLevel !== 'founder_only')
+        .filter((h) => h.similarity >= 0.25)
+        .map((h) => ({
+          docId: h.doc.id,
+          title: h.doc.title,
+          version: h.doc.version,
+          category: h.doc.category,
+          score: Number(h.similarity.toFixed(3)),
+          excerpt: h.doc.content.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ').slice(0, 220),
+        }));
+    }
+
+    if (citations.length === 0) {
+      citations = retrieveApprovedDocs(question, allowedDocs, {
+        queryEmbedding: queryEmbedding ?? undefined,
+        topK: 3,
+        minScore: 0.14,
+      });
+    }
+
+    const isOpsQuery =
+      /(summary|overview|pending|approval|overdue|follow-up|consultation|today|pipeline|kpi|status)/i.test(
+        question
+      );
+    const ws = await buildWorkspacePayload(req.user!);
+    const followUpTxt =
+      ws.metrics.followUpsOnTimePct === null ? 'No follow-ups logged yet' : `${ws.metrics.followUpsOnTimePct}%`;
+    const opsSummary = `Pending decisions: ${ws.metrics.needsDecisionCount} (${ws.metrics.highPriorityDecisionCount} high priority). Consultations today: ${ws.metrics.consultationsTodayCount}. Follow-ups on time: ${followUpTxt}. Pipeline: ${ws.metrics.pipeline.newEnquiries} new enquiries, ${ws.metrics.pipeline.consultationBooked} booked, ${ws.metrics.pipeline.awaitingFollowUp} awaiting follow-up, ${ws.metrics.pipeline.activeClients} active clients.`;
+
+    let reply: AssistantReply;
+    try {
+      const llm = await answerAssistantWithGemini({ question, citations, opsSummary });
+      if (llm) {
+        reply = {
+          answer: llm.answer,
+          grounded: citations.length > 0 || isOpsQuery,
+          confidence:
+            citations.length > 0
+              ? Math.min(0.97, 0.72 + citations[0].score * 0.25)
+              : isOpsQuery
+                ? 0.92
+                : 0.35,
+          citations,
+          escalated: citations.length === 0 && !isOpsQuery,
+          escalationReason:
+            citations.length === 0 && !isOpsQuery
+              ? 'No approved BLEN document matched this question; verify with the founder.'
+              : undefined,
+          modelUsed: llm.modelUsed,
+          mode: 'gemini_live',
+        };
+        return res.json(reply);
+      }
+    } catch (err) {
+      console.warn('Assistant Gemini call error:', (err as Error)?.message);
+    }
+
+    if (isOpsQuery) {
+      reply = {
+        answer: `Current operational summary: ${opsSummary}`,
+        grounded: true,
+        confidence: 0.95,
+        citations,
+        escalated: false,
+        modelUsed: 'deterministic-ops',
+        mode: 'deterministic_rag',
+      };
+    } else if (citations.length > 0) {
+      const top = citations[0];
+      reply = {
+        answer: `Based on approved document "${top.title}" (v${top.version}): ${top.excerpt}`,
+        grounded: true,
+        confidence: Math.min(0.95, Number((0.68 + top.score * 0.28).toFixed(2))),
+        citations,
+        escalated: false,
+        modelUsed: 'approved-rag-retriever',
+        mode: 'deterministic_rag',
+      };
+    } else {
+      reply = {
+        answer:
+          'I could not find an approved BLEN Consult document that answers this question. Please add and approve the official BLEN source document in the Knowledge Base or escalate to the founder.',
+        grounded: false,
+        confidence: 0.28,
+        citations: [],
+        escalated: true,
+        escalationReason: 'No approved document covers this topic.',
+        modelUsed: 'approved-rag-retriever',
+        mode: 'deterministic_rag',
+      };
+    }
+
+    return res.json(reply);
+  });
+
+  // Run 60-enquiry evaluation benchmark against live approved knowledge docs
+  app.post('/api/evaluations/run', requireAuth, async (req, res) => {
+    const data = await loadWorkspaceData();
+    const report = runSixtyEnquiryEvaluation(EVALUATION_SCENARIOS, data.knowledgeDocs);
+    await insertEvaluationRun(report);
+
+    await addAuditEvent({
+      actor: `AI Evaluation Harness (${req.user!.fullName})`,
+      action: 'evaluation_completed',
+      entityType: 'evaluation',
+      entityId: report.id,
+      summary: `60-enquiry benchmark: ${report.classificationAccuracy}% classification, ${report.groundedAnswerRate}% grounded, ${report.wrongAnswerRate}% wrong-answer`,
+    });
+
+    return res.json({ report, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Settings (Founder-only Autonomy Dial, AI Disclosure, NDPA 2023)
+  app.patch('/api/settings', requireAuth, requireRole('founder'), async (req, res) => {
+    const parsed = settingsPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings update.' });
+    }
+    const settings = await saveSettings(parsed.data);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'settings_updated',
+      entityType: 'settings',
+      entityId: 'workspace',
+      summary: parsed.data.autonomyLevel
+        ? `Updated Autonomy Dial to ${parsed.data.autonomyLevel}`
+        : 'Updated platform governance settings',
+    });
+
+    return res.json({ settings, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Baseline KPI updates (Founder-only discovery validation)
+  app.patch('/api/baseline', requireAuth, requireRole('founder'), async (req, res) => {
+    const parsed = baselinePatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid baseline metrics.' });
+    }
+    const baseline = await saveBaseline(parsed.data);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'baseline_updated',
+      entityType: 'settings',
+      entityId: 'baseline',
+      summary: parsed.data.validatedWithFounder
+        ? 'Validated BLEN Consult manual baseline metrics with founder'
+        : 'Updated BLEN Consult baseline metrics',
+    });
+
+    return res.json({ baseline, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // NDPA 2023 export & partner data purge (Founder-only)
+  app.get('/api/export', requireAuth, requireRole('founder'), async (_req, res) => {
+    const data = await loadWorkspaceData();
+    res.setHeader('Content-Disposition', 'attachment; filename="blen-consult-records.json"');
+    res.json({
+      exportedAt: new Date().toISOString(),
+      notice: 'Exported under NDPA 2023 data access & auditability controls.',
+      clients: data.clients,
+      enquiries: data.enquiries,
+      consultations: data.consultations,
+      followUps: data.followUps,
+      knowledgeDocs: data.knowledgeDocs.map(({ embedding: _emb, ...rest }) => rest),
+      workflowRuns: data.workflowRuns,
+      auditEvents: data.auditEvents,
+      latestEvaluation: data.latestEvaluation,
+      baseline: data.baseline,
+      settings: data.settings,
+    });
+  });
+
+  app.post('/api/data/purge', requireAuth, requireRole('founder'), async (req, res) => {
+    await purgePartnerData(req.user!.fullName);
+    return res.json({ workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Vite dev middleware or production static files
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`BLEN Consult server listening on http://localhost:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

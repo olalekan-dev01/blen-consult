@@ -1,0 +1,22 @@
+BLEN Consult — AI-Powered Business Foundation
+Copyright 2026 Team Frontier Titans (Project Lead: Endurance Ogashi)
+
+This product includes software source code licensed under the
+Apache License, Version 2.0 (see LICENSE).
+
+Documentation Notice
+--------------------
+Project documentation under /docs, README.md, SUBMISSION_READINESS.md,
+and IMPLEMENTATION_PLAN.md is released under Creative Commons Attribution 4.0
+International (CC-BY 4.0), per Section 19 of the approved ATF proposal.
+
+Third-Party License Audit (21 December 2026)
+--------------------------------------------
+All 216 unique installed npm packages (including all 23 direct dependencies
+declared in package.json) were scanned locally against their package.json
+license metadata:
+- Direct licenses: MIT, Apache-2.0, BSD-2-Clause, ISC
+- Copyleft (GPL/AGPL/LGPL/SSPL), proprietary, or unknown licenses found: 0
+
+Notice: Re-run the dependency license audit before checking the final
+Apache 2.0 declaration checkbox on the ATF portal if packages are added.

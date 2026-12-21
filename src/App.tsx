@@ -1,0 +1,763 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Bell,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  Menu,
+  X,
+} from 'lucide-react';
+import { Sidebar } from './components/Sidebar';
+import { AuthGate } from './components/AuthGate';
+import { PublicEnquiryPage } from './components/PublicEnquiryPage';
+import { OverviewView } from './components/OverviewView';
+import { InboxView } from './components/InboxView';
+import { ClientsView } from './components/ClientsView';
+import { ConsultationsView } from './components/ConsultationsView';
+import { FollowUpsView } from './components/FollowUpsView';
+import { KnowledgeView } from './components/KnowledgeView';
+import { AutomationsView } from './components/AutomationsView';
+import { ReportsView } from './components/ReportsView';
+import { SettingsView } from './components/SettingsView';
+import { ReviewModal } from './components/ReviewModal';
+import type {
+  AppSettings,
+  AssistantReply,
+  AuthStatusPayload,
+  BaselineMetrics,
+  ConsultationRecord,
+  DocApprovalStatus,
+  EnquiryChannel,
+  EnquiryRecord,
+  NavView,
+  PipelineStage,
+  UserRole,
+  WorkspacePayload,
+} from './types';
+
+const VIEW_HEADERS: Record<NavView, { kicker: string; title: string; subtitle: string }> = {
+  overview: {
+    kicker: 'BUSINESS OPERATIONS',
+    title: 'Good morning. Here’s what needs your attention.',
+    subtitle: 'Routine work is handled automatically. Review exceptions and decisions.',
+  },
+  inbox: {
+    kicker: 'ENQUIRY TRIAGE',
+    title: 'Inbox',
+    subtitle: 'Capture website and email enquiries through the LangGraph 7-step workflow.',
+  },
+  clients: {
+    kicker: 'CRM RECORDS',
+    title: 'Clients & Pipeline',
+    subtitle: 'Organised prospect profiles, interaction history, NDPA consent, and opt-out tracking.',
+  },
+  consultations: {
+    kicker: 'SCHEDULING',
+    title: 'Consultations',
+    subtitle: 'Live deterministic slot checks with conflict prevention and confirmation reminders.',
+  },
+  followups: {
+    kicker: 'OUTREACH AUTOMATION',
+    title: 'Follow-ups',
+    subtitle: 'Automated follow-ups capped at 2 unanswered messages with instant opt-out suppression.',
+  },
+  knowledge: {
+    kicker: 'RAG KNOWLEDGE SYSTEM',
+    title: 'Knowledge Base',
+    subtitle: 'Only approved BLEN documents power assistant replies and grounded citations.',
+  },
+  automations: {
+    kicker: 'ORCHESTRATION & EVALUATION',
+    title: 'Automations',
+    subtitle: 'Stateful LangGraph execution trace, audit log, and 60-enquiry evaluation benchmark.',
+  },
+  reports: {
+    kicker: 'MEASURED IMPACT',
+    title: 'Reports',
+    subtitle: 'Track the four priority KPIs against validated BLEN Consult manual baselines.',
+  },
+  settings: {
+    kicker: 'GOVERNANCE & CONTROLS',
+    title: 'Settings',
+    subtitle: 'Configure the Autonomy Dial, explicit AI disclosure, team access, and NDPA 2023 safeguards.',
+  },
+};
+
+export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  // Bearer session token is kept strictly in React memory (never localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [needsSetup, setNeedsSetup] = useState<boolean>(false);
+  const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<NavView>('overview');
+  const [viewFilter, setViewFilter] = useState<string | undefined>(undefined);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+
+  const [reviewState, setReviewState] = useState<{
+    enquiry: EnquiryRecord;
+    mode: 'review' | 'takeover';
+  } | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+
+  const showToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
+    setToast({ text, tone });
+    setTimeout(() => {
+      setToast((prev) => (prev?.text === text ? null : prev));
+    }, 3500);
+  }, []);
+
+  const authFetch = useCallback(
+    async (url: string, init: RequestInit = {}): Promise<Response> => {
+      const headers = new Headers(init.headers);
+      if (authToken) {
+        headers.set('Authorization', `Bearer ${authToken}`);
+      }
+      const res = await fetch(url, { ...init, headers });
+      if (res.status === 401) {
+        setAuthToken(null);
+        setWorkspace(null);
+        setNeedsSetup(false);
+      }
+      return res;
+    },
+    [authToken]
+  );
+
+  const checkAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok) throw new Error('Unable to reach BLEN Consult server.');
+      const status = (await res.json()) as AuthStatusPayload;
+      setNeedsSetup(status.needsSetup);
+      setError(null);
+    } catch (err) {
+      setError((err as Error)?.message ?? 'Connection failed.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  function navigatePath(nextPath: string) {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }
+
+  function handleAuthSuccess(token: string, wsPayload: unknown) {
+    setAuthToken(token);
+    setWorkspace(wsPayload as WorkspacePayload);
+    setNeedsSetup(false);
+    setActiveView('overview');
+    setError(null);
+  }
+
+  async function handleSignOut() {
+    try {
+      if (authToken) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+      }
+    } finally {
+      setAuthToken(null);
+      setWorkspace(null);
+      setReviewState(null);
+      setNotificationsOpen(false);
+      void checkAuthStatus();
+    }
+  }
+
+  function handleNavigate(view: NavView, filter?: string) {
+    setActiveView(view);
+    setViewFilter(filter);
+    setNotificationsOpen(false);
+  }
+
+  async function handleReviewSubmit(
+    action: 'approve_send' | 'take_over' | 'reject' | 'escalate',
+    replyText: string
+  ) {
+    if (!reviewState) return;
+    setReviewBusy(true);
+    try {
+      const res = await authFetch(`/api/enquiries/${encodeURIComponent(reviewState.enquiry.id)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, replyText }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Action failed.');
+      setWorkspace(json.workspace);
+      setReviewState(null);
+      const msgs: Record<typeof action, string> = {
+        approve_send: 'Reply approved and logged.',
+        take_over: 'Taken over by reviewer.',
+        reject: 'Draft rejected.',
+        escalate: 'Enquiry kept in escalated queue.',
+      };
+      showToast(msgs[action]);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not complete action.', 'err');
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
+  async function handleSubmitEnquiry(payload: {
+    clientName: string;
+    clientEmail: string;
+    company?: string;
+    channel: EnquiryChannel;
+    subject: string;
+    message: string;
+    consentGiven: boolean;
+  }): Promise<boolean> {
+    try {
+      const res = await authFetch('/api/enquiries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Submission failed.');
+      setWorkspace(json.workspace);
+      showToast(`Processed via LangGraph: ${json.enquiry.reasonBadge} → ${json.enquiry.status.replace('_', ' ')}`);
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Enquiry submission failed.', 'err');
+      return false;
+    }
+  }
+
+  async function handleUpdateClient(
+    id: string,
+    patch: { optedOut?: boolean; stage?: PipelineStage; notes?: string }
+  ) {
+    try {
+      const res = await authFetch(`/api/clients/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Update failed.');
+      setWorkspace(json.workspace);
+      showToast(patch.optedOut ? 'Contact marked Do Not Contact.' : 'Client record updated.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Update failed.', 'err');
+    }
+  }
+
+  async function handleBookConsultation(payload: {
+    clientName: string;
+    clientEmail: string;
+    title: string;
+    date: string;
+    time: string;
+    durationMinutes: number;
+    bookedAutomatically: boolean;
+    notes?: string;
+  }): Promise<boolean> {
+    try {
+      const res = await authFetch('/api/consultations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Booking failed.');
+      setWorkspace(json.workspace);
+      showToast(`Consultation booked for ${payload.date} at ${payload.time}.`);
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Booking conflict.', 'err');
+      return false;
+    }
+  }
+
+  async function handleConsultationStatus(id: string, status: ConsultationRecord['status']) {
+    try {
+      const res = await authFetch(`/api/consultations/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Status update failed.');
+      setWorkspace(json.workspace);
+      showToast(`Consultation marked ${status}.`);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Status update failed.', 'err');
+    }
+  }
+
+  async function handleFollowUpAction(id: string, action: 'send' | 'mark_replied' | 'opt_out') {
+    try {
+      const res = await authFetch(`/api/followups/${encodeURIComponent(id)}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Action failed.');
+      setWorkspace(json.workspace);
+      showToast(json.rule?.reason || 'Follow-up updated.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Follow-up action failed.', 'err');
+    }
+  }
+
+  async function handleRunFollowUpTick() {
+    try {
+      const res = await authFetch('/api/followups/tick', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Scheduler failed.');
+      setWorkspace(json.workspace);
+      showToast(`Scheduler tick: ${json.sent} sent, ${json.stopped} stopped by rules.`);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Scheduler tick failed.', 'err');
+    }
+  }
+
+  async function handleAddKnowledgeDoc(payload: {
+    title: string;
+    source: string;
+    category: string;
+    owner: string;
+    version: string;
+    approvalStatus: DocApprovalStatus;
+    accessLevel: 'public' | 'internal' | 'founder_only';
+    content: string;
+  }): Promise<boolean> {
+    try {
+      const res = await authFetch('/api/knowledge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not add document.');
+      setWorkspace(json.workspace);
+      showToast('Knowledge document saved.');
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not add document.', 'err');
+      return false;
+    }
+  }
+
+  async function handleUpdateKnowledgeStatus(id: string, approvalStatus: DocApprovalStatus) {
+    try {
+      const res = await authFetch(`/api/knowledge/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approvalStatus }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Update failed.');
+      setWorkspace(json.workspace);
+      showToast(`Document marked ${approvalStatus}.`);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Update failed.', 'err');
+    }
+  }
+
+  async function handleAskAssistant(question: string): Promise<AssistantReply | null> {
+    try {
+      const res = await authFetch('/api/assistant/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Assistant error.');
+      return json as AssistantReply;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Assistant failed.', 'err');
+      return null;
+    }
+  }
+
+  async function handleRunEvaluation() {
+    try {
+      const res = await authFetch('/api/evaluations/run', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Evaluation failed.');
+      setWorkspace(json.workspace);
+      showToast(`60-enquiry evaluation complete: ${json.report.groundedAnswerRate}% grounded.`);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Evaluation failed.', 'err');
+    }
+  }
+
+  async function handleSaveSettings(patch: Partial<AppSettings>) {
+    try {
+      const res = await authFetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not save settings.');
+      setWorkspace(json.workspace);
+      showToast('Governance settings saved.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Save failed.', 'err');
+    }
+  }
+
+  async function handleSaveBaseline(patch: Partial<BaselineMetrics>) {
+    try {
+      const res = await authFetch('/api/baseline', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not save baseline.');
+      setWorkspace(json.workspace);
+      showToast('BLEN baseline metrics saved.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Baseline save failed.', 'err');
+    }
+  }
+
+  async function handleCreateUser(payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    role: UserRole;
+  }): Promise<boolean> {
+    try {
+      const res = await authFetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not create user.');
+      setWorkspace(json.workspace);
+      showToast(`Added ${payload.role} account for ${payload.fullName}.`);
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not create user.', 'err');
+      return false;
+    }
+  }
+
+  async function handleDeleteUser(id: string) {
+    try {
+      const res = await authFetch(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not remove user.');
+      setWorkspace(json.workspace);
+      showToast('Team account removed.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not remove user.', 'err');
+    }
+  }
+
+  async function handleExportData() {
+    try {
+      const res = await authFetch('/api/export');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Export failed.' }));
+        throw new Error(err.error || 'Export failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'blen-consult-records.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Records exported as JSON.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Export failed.', 'err');
+    }
+  }
+
+  async function handlePurgeData() {
+    try {
+      const res = await authFetch('/api/data/purge', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Purge failed.');
+      setWorkspace(json.workspace);
+      showToast('Partner & operational records purged per NDPA 2023.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Purge failed.', 'err');
+    }
+  }
+
+  if (pathname === '/enquire' || pathname === '/enquire/') {
+    return <PublicEnquiryPage onGoToPortal={() => navigatePath('/')} />;
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#081A38] text-slate-200 text-[15px] font-medium">
+        Loading BLEN Consult Business Operations...
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F1F5FB] p-6">
+        <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+          <h1 className="text-[18px] font-bold text-[#081A38]">Could not connect</h1>
+          <p className="mt-2 text-[14px] text-slate-600">{error}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void checkAuthStatus();
+            }}
+            className="mt-4 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authToken || !workspace) {
+    return (
+      <AuthGate
+        needsSetup={needsSetup}
+        onAuthSuccess={handleAuthSuccess}
+        onOpenPublicForm={() => navigatePath('/enquire')}
+      />
+    );
+  }
+
+  const header = VIEW_HEADERS[activeView];
+  const pendingAlerts = workspace.enquiries.filter(
+    (e) => e.status === 'needs_review' || e.status === 'escalated'
+  );
+  const formattedDate = new Date(`${workspace.settings.businessDate}T12:00:00Z`).toLocaleDateString(
+    'en-GB',
+    { day: '2-digit', month: 'short', year: 'numeric' }
+  );
+
+  return (
+    <div className="min-h-screen flex bg-[#F1F5FB] text-[#081A38]">
+      <Sidebar
+        activeView={activeView}
+        onSelect={(v) => handleNavigate(v)}
+        inboxBadgeCount={workspace.metrics.needsDecisionCount}
+        currentUser={workspace.currentUser}
+        onSignOut={() => void handleSignOut()}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-7 py-4 lg:py-5">
+        <header className="mb-4 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden mt-1 rounded-lg border border-slate-200 bg-white p-2 text-slate-700 hover:bg-slate-50"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="min-w-0">
+              <div className="text-[11.5px] font-bold tracking-[0.06em] text-slate-500">
+                {header.kicker}
+              </div>
+              <h1 className="mt-0.5 text-[24px] sm:text-[28px] font-bold leading-tight tracking-tight text-[#081A38]">
+                {header.title}
+              </h1>
+              <p className="mt-0.5 text-[14px] sm:text-[14.5px] font-medium text-slate-600">
+                {header.subtitle}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0 relative">
+            <button
+              type="button"
+              onClick={() => handleNavigate('consultations')}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[13.5px] font-semibold text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Calendar className="h-4 w-4 text-slate-500" />
+              <span className="tabular-nums">Today, {formattedDate}</span>
+              <ChevronDown className="h-4 w-4 text-slate-400" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen((prev) => !prev)}
+              aria-label={`Notifications (${pendingAlerts.length} pending)`}
+              className="relative rounded-xl border border-slate-200 bg-white p-2.5 text-slate-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:bg-slate-50"
+            >
+              <Bell className="h-[19px] w-[19px]" />
+              {pendingAlerts.length > 0 && (
+                <span className="absolute right-2 top-2 h-2.5 w-2.5 rounded-full bg-[#E53935] ring-2 ring-white" />
+              )}
+            </button>
+
+            {notificationsOpen && (
+              <div className="absolute right-0 top-12 z-40 w-80 max-w-[90vw] rounded-2xl border border-slate-200 bg-white p-4 shadow-xl">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                  <span className="text-[14px] font-bold text-[#081A38]">
+                    Pending decisions ({pendingAlerts.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setNotificationsOpen(false)}
+                    aria-label="Close notifications"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-100"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mt-2.5 space-y-2 max-h-72 overflow-y-auto">
+                  {pendingAlerts.length === 0 ? (
+                    <p className="text-[13px] text-slate-500 py-3 text-center">No pending alerts.</p>
+                  ) : (
+                    pendingAlerts.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setNotificationsOpen(false);
+                          setReviewState({ enquiry: item, mode: 'review' });
+                        }}
+                        className="w-full text-left rounded-xl p-2.5 hover:bg-slate-50 transition-colors"
+                      >
+                        <div className="text-[13.5px] font-semibold text-[#081A38]">
+                          {item.clientName} · {item.reasonBadge}
+                        </div>
+                        <div className="text-[12px] text-slate-600 line-clamp-1 mt-0.5">{item.message}</div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {activeView === 'overview' && (
+          <OverviewView
+            workspace={workspace}
+            onNavigate={handleNavigate}
+            onReview={(enquiry, mode) => setReviewState({ enquiry, mode })}
+          />
+        )}
+        {activeView === 'inbox' && (
+          <InboxView
+            workspace={workspace}
+            initialFilter={viewFilter}
+            onReview={(enquiry, mode) => setReviewState({ enquiry, mode })}
+            onSubmitEnquiry={handleSubmitEnquiry}
+          />
+        )}
+        {activeView === 'clients' && (
+          <ClientsView
+            workspace={workspace}
+            initialStage={viewFilter}
+            onUpdateClient={handleUpdateClient}
+          />
+        )}
+        {activeView === 'consultations' && (
+          <ConsultationsView
+            workspace={workspace}
+            onBook={handleBookConsultation}
+            onUpdateStatus={handleConsultationStatus}
+          />
+        )}
+        {activeView === 'followups' && (
+          <FollowUpsView
+            workspace={workspace}
+            onAction={handleFollowUpAction}
+            onRunTick={handleRunFollowUpTick}
+          />
+        )}
+        {activeView === 'knowledge' && (
+          <KnowledgeView
+            workspace={workspace}
+            onAddDoc={handleAddKnowledgeDoc}
+            onUpdateStatus={handleUpdateKnowledgeStatus}
+            onAskAssistant={handleAskAssistant}
+          />
+        )}
+        {activeView === 'automations' && (
+          <AutomationsView
+            workspace={workspace}
+            initialTab={viewFilter}
+            onRunEvaluation={handleRunEvaluation}
+          />
+        )}
+        {activeView === 'reports' && (
+          <ReportsView
+            workspace={workspace}
+            onSaveBaseline={handleSaveBaseline}
+          />
+        )}
+        {activeView === 'settings' && (
+          <SettingsView
+            workspace={workspace}
+            onSaveSettings={handleSaveSettings}
+            onExportData={handleExportData}
+            onPurgeData={handlePurgeData}
+            onCreateUser={handleCreateUser}
+            onDeleteUser={handleDeleteUser}
+          />
+        )}
+      </main>
+
+      <ReviewModal
+        enquiry={reviewState?.enquiry ?? null}
+        workflowRun={
+          reviewState?.enquiry.workflowRunId
+            ? workspace.workflowRuns.find((r) => r.id === reviewState.enquiry.workflowRunId)
+            : undefined
+        }
+        initialMode={reviewState?.mode ?? 'review'}
+        busy={reviewBusy}
+        onClose={() => setReviewState(null)}
+        onSubmit={handleReviewSubmit}
+      />
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl px-4 py-3 text-[13.5px] font-semibold shadow-lg ${
+            toast.tone === 'err' ? 'bg-red-700 text-white' : 'bg-[#081A38] text-white'
+          }`}
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{toast.text}</span>
+        </div>
+      )}
+    </div>
+  );
+}

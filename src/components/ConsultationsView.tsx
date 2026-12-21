@@ -1,0 +1,301 @@
+import React, { useMemo, useState } from 'react';
+import { Calendar, CheckCircle2, Clock, Plus, X } from 'lucide-react';
+import { BUSINESS_SLOTS, getAvailableSlotsForDate } from '../lib/domain';
+import type { ConsultationRecord, WorkspacePayload } from '../types';
+
+interface ConsultationsViewProps {
+  workspace: WorkspacePayload;
+  onBook: (payload: {
+    clientName: string;
+    clientEmail: string;
+    title: string;
+    date: string;
+    time: string;
+    durationMinutes: number;
+    bookedAutomatically: boolean;
+    notes?: string;
+  }) => Promise<boolean>;
+  onUpdateStatus: (id: string, status: ConsultationRecord['status']) => Promise<void>;
+}
+
+export function ConsultationsView({ workspace, onBook, onUpdateStatus }: ConsultationsViewProps) {
+  const [selectedDate, setSelectedDate] = useState(workspace.settings.businessDate);
+  const [showBookModal, setShowBookModal] = useState(false);
+  const [clientName, setClientName] = useState('');
+  const [clientEmail, setClientEmail] = useState('');
+  const [title, setTitle] = useState('Discovery consultation');
+  const [slotTime, setSlotTime] = useState('11:00');
+  const [bookedAutomatically, setBookedAutomatically] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const openSlots = useMemo(
+    () => getAvailableSlotsForDate(selectedDate, workspace.consultations),
+    [selectedDate, workspace.consultations]
+  );
+
+  const sortedConsultations = useMemo(
+    () =>
+      [...workspace.consultations].sort((a, b) =>
+        `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`)
+      ),
+    [workspace.consultations]
+  );
+
+  async function handleBook(e: React.FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    const ok = await onBook({
+      clientName: clientName.trim(),
+      clientEmail: clientEmail.trim(),
+      title: title.trim(),
+      date: selectedDate,
+      time: slotTime,
+      durationMinutes: 45,
+      bookedAutomatically,
+    });
+    setSubmitting(false);
+    if (ok) {
+      setClientName('');
+      setClientEmail('');
+      setShowBookModal(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <label htmlFor="calendar-date-input" className="text-[13.5px] font-semibold text-slate-700">
+            Check availability for:
+          </label>
+          <input
+            id="calendar-date-input"
+            type="date"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-[13.5px] tabular-nums focus:border-[#0B63E5] outline-none"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setSlotTime(openSlots[0] || BUSINESS_SLOTS[0]);
+            setShowBookModal(true);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF]"
+        >
+          <Plus className="h-4 w-4" />
+          Book consultation
+        </button>
+      </div>
+
+      {/* Deterministic slot grid */}
+      <section className="rounded-2xl border border-slate-200/80 bg-white px-6 py-5 shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-[16.5px] font-bold text-[#081A38]">
+            <Clock className="h-5 w-5 text-[#1264D6]" />
+            Live calendar slots · {selectedDate} (WAT)
+          </h2>
+          <span className="text-[13px] font-medium text-slate-600 tabular-nums">
+            {openSlots.length} of {BUSINESS_SLOTS.length} open
+          </span>
+        </div>
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {BUSINESS_SLOTS.map((slot) => {
+            const booked = workspace.consultations.find(
+              (c) => c.date === selectedDate && c.time === slot && c.status !== 'cancelled'
+            );
+            return (
+              <button
+                key={slot}
+                type="button"
+                disabled={Boolean(booked)}
+                onClick={() => {
+                  setSlotTime(slot);
+                  setShowBookModal(true);
+                }}
+                className={`rounded-xl border px-3 py-3 text-left transition-colors ${
+                  booked
+                    ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
+                    : 'border-[#C9DCFA] bg-[#F1F6FF] text-[#0B4DA2] hover:bg-[#E2EEFF]'
+                }`}
+              >
+                <div className="font-mono text-[14.5px] font-semibold tabular-nums">{slot}</div>
+                <div className="mt-1 text-[12px] truncate">
+                  {booked ? `Booked · ${booked.clientName}` : 'Available'}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Consultations table */}
+      <section className="rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-x-auto">
+        <div className="flex items-center gap-2 border-b border-slate-100 px-6 py-4">
+          <Calendar className="h-5 w-5 text-[#0D213F]" />
+          <h2 className="text-[16.5px] font-bold text-[#081A38]">All scheduled consultations</h2>
+        </div>
+        <table className="w-full text-left text-[13.5px]">
+          <thead className="border-b border-slate-100 bg-slate-50/70 text-[12px] font-semibold text-slate-500">
+            <tr>
+              <th className="px-5 py-3">Date &amp; Time</th>
+              <th className="px-4 py-3">Client</th>
+              <th className="px-4 py-3">Session</th>
+              <th className="px-4 py-3">Booking mode</th>
+              <th className="px-4 py-3">Status</th>
+              <th className="px-5 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {sortedConsultations.map((item) => (
+              <tr key={item.id} className="hover:bg-slate-50/60">
+                <td className="px-5 py-3.5 font-mono text-[13px] font-medium text-slate-800 tabular-nums whitespace-nowrap">
+                  {item.date} · {item.time}
+                </td>
+                <td className="px-4 py-3.5">
+                  <div className="font-semibold text-[#081A38]">{item.clientName}</div>
+                  <div className="text-[12px] text-slate-500">{item.clientEmail}</div>
+                </td>
+                <td className="px-4 py-3.5 text-slate-700">{item.title}</td>
+                <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">
+                  {item.bookedAutomatically ? 'Automated' : 'Manual founder'}
+                </td>
+                <td className="px-4 py-3.5 font-medium text-slate-800 capitalize whitespace-nowrap">
+                  {item.status.replace('_', ' ')}
+                </td>
+                <td className="px-5 py-3.5 text-right whitespace-nowrap space-x-2">
+                  {item.status !== 'completed' && item.status !== 'cancelled' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateStatus(item.id, 'completed')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[12px] font-semibold text-slate-700 hover:bg-slate-100"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5 text-[#16A34A]" />
+                        Complete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateStatus(item.id, 'cancelled')}
+                        className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[12px] font-semibold text-red-700 hover:bg-red-100"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      {showBookModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="book-modal-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+              <h2 id="book-modal-title" className="text-[17px] font-bold text-[#081A38]">
+                Book consultation ({selectedDate})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowBookModal(false)}
+                aria-label="Close booking dialog"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={handleBook} className="space-y-4 px-6 py-5">
+              <div>
+                <label htmlFor="bk-name" className="block text-[13px] font-semibold text-slate-700">
+                  Client name
+                </label>
+                <input
+                  id="bk-name"
+                  required
+                  value={clientName}
+                  onChange={(e) => setClientName(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-[14px]"
+                />
+              </div>
+              <div>
+                <label htmlFor="bk-email" className="block text-[13px] font-semibold text-slate-700">
+                  Email
+                </label>
+                <input
+                  id="bk-email"
+                  type="email"
+                  required
+                  value={clientEmail}
+                  onChange={(e) => setClientEmail(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-[14px]"
+                />
+              </div>
+              <div>
+                <label htmlFor="bk-title" className="block text-[13px] font-semibold text-slate-700">
+                  Session title
+                </label>
+                <input
+                  id="bk-title"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-[14px]"
+                />
+              </div>
+              <div>
+                <label htmlFor="bk-slot" className="block text-[13px] font-semibold text-slate-700">
+                  Time slot (WAT)
+                </label>
+                <select
+                  id="bk-slot"
+                  value={slotTime}
+                  onChange={(e) => setSlotTime(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-[14px] font-mono"
+                >
+                  {BUSINESS_SLOTS.map((slot) => (
+                    <option key={slot} value={slot}>
+                      {slot} {openSlots.includes(slot) ? '(Open)' : '(Occupied — will reject conflict)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label className="flex items-center gap-2 text-[13px] text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={bookedAutomatically}
+                  onChange={(e) => setBookedAutomatically(e.target.checked)}
+                  className="h-4 w-4 accent-[#0B63E5]"
+                />
+                Record as automated booking (no manual founder step)
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBookModal(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-[13.5px] font-medium text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
+                >
+                  {submitting ? 'Checking slot...' : 'Confirm booking'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
