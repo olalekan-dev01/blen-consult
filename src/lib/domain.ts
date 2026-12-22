@@ -535,21 +535,74 @@ export function evaluateFollowUpRule(params: {
   };
 }
 
+export function timeToMinutes(hhmm: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(hhmm.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
+    return null;
+  }
+  return hours * 60 + minutes;
+}
+
+export function isValidCalendarDate(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
+export function isPermittedBusinessSlot(
+  timeStr: string,
+  durationMinutes = 45,
+  workingHoursStart = '09:00',
+  workingHoursEnd = '17:00'
+): boolean {
+  if (!(BUSINESS_SLOTS as readonly string[]).includes(timeStr)) return false;
+  const startMin = timeToMinutes(timeStr);
+  const openMin = timeToMinutes(workingHoursStart);
+  const closeMin = timeToMinutes(workingHoursEnd);
+  if (startMin === null || openMin === null || closeMin === null) return false;
+  return startMin >= openMin && startMin + durationMinutes <= closeMin;
+}
+
 export function isSlotAvailable(
   date: string,
   time: string,
-  consultations: Pick<ConsultationRecord, 'date' | 'time' | 'status'>[]
+  consultations: Pick<ConsultationRecord, 'date' | 'time' | 'status' | 'durationMinutes'>[],
+  durationMinutes = 45
 ): boolean {
-  return !consultations.some(
-    (c) => c.date === date && c.time === time && c.status !== 'cancelled'
-  );
+  if (!isValidCalendarDate(date)) return false;
+  const candidateStart = timeToMinutes(time);
+  if (candidateStart === null) return false;
+  const candidateEnd = candidateStart + Math.max(15, durationMinutes);
+
+  return !consultations.some((c) => {
+    if (c.date !== date || c.status === 'cancelled') return false;
+    const existingStart = timeToMinutes(c.time);
+    if (existingStart === null) return false;
+    const existingEnd = existingStart + Math.max(15, c.durationMinutes || 45);
+    return candidateStart < existingEnd && existingStart < candidateEnd;
+  });
 }
 
 export function getAvailableSlotsForDate(
   date: string,
-  consultations: Pick<ConsultationRecord, 'date' | 'time' | 'status'>[]
+  consultations: Pick<ConsultationRecord, 'date' | 'time' | 'status' | 'durationMinutes'>[],
+  durationMinutes = 45
 ): string[] {
-  return BUSINESS_SLOTS.filter((slot) => isSlotAvailable(date, slot, consultations));
+  if (!isValidCalendarDate(date)) return [];
+  return BUSINESS_SLOTS.filter((slot) =>
+    isSlotAvailable(date, slot, consultations, durationMinutes)
+  );
 }
 
 export function findDuplicateEnquiry(

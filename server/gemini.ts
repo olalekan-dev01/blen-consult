@@ -5,15 +5,18 @@ export const CLASSIFY_MODEL = 'gemini-helium';
 export const PROMPT_VERSION = 'v1.0';
 
 let sharedClient: GoogleGenAI | null = null;
+let sharedClientKey: string | undefined;
 
 export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 5);
 }
 
 function getAiClient(): GoogleGenAI {
-  if (!sharedClient) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!sharedClient || sharedClientKey !== apiKey) {
+    sharedClientKey = apiKey;
     sharedClient = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
   }

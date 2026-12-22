@@ -53,6 +53,7 @@ export function AutomationsView({
   const evalReport = workspace.latestEvaluation;
   const liveEvalReport = workspace.latestLiveEvaluation;
   const isFounder = workspace.currentUser.role === 'founder';
+  const activeTab = isFounder ? tab : 'flow';
 
   return (
     <div className="space-y-5">
@@ -62,49 +63,55 @@ export function AutomationsView({
             type="button"
             onClick={() => setTab('flow')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13.5px] font-semibold ${
-              tab === 'flow' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              activeTab === 'flow' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <GitBranch className="h-4 w-4" />
             5-node graph &amp; services
           </button>
-          <button
-            type="button"
-            onClick={() => setTab('logs')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13.5px] font-semibold ${
-              tab === 'logs' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <History className="h-4 w-4" />
-            Activity &amp; audit log
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('eval')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13.5px] font-semibold ${
-              tab === 'eval' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <FlaskConical className="h-4 w-4" />
-            60-enquiry evaluation
-          </button>
+          {isFounder && (
+            <>
+              <button
+                type="button"
+                onClick={() => setTab('logs')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13.5px] font-semibold ${
+                  activeTab === 'logs' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <History className="h-4 w-4" />
+                Activity &amp; audit log
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('eval')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13.5px] font-semibold ${
+                  activeTab === 'eval' ? 'bg-white text-[#081A38] shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FlaskConical className="h-4 w-4" />
+                60-enquiry evaluation
+              </button>
+            </>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setTab('eval');
-            void handleEval();
-          }}
-          disabled={runningEval}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
-        >
-          <Play className="h-4 w-4" />
-          {runningEval ? 'Running 60 scenarios...' : 'Run 60-enquiry benchmark'}
-        </button>
+        {isFounder && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab('eval');
+              void handleEval();
+            }}
+            disabled={runningEval}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
+          >
+            <Play className="h-4 w-4" />
+            {runningEval ? 'Running 60 scenarios...' : 'Run 60-enquiry benchmark'}
+          </button>
+        )}
       </div>
 
-      {tab === 'flow' && (
+      {activeTab === 'flow' && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             {FLOW_NODES.map((node) => (
@@ -163,7 +170,7 @@ export function AutomationsView({
         </div>
       )}
 
-      {tab === 'logs' && (
+      {activeTab === 'logs' && isFounder && (
         <section className="rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-x-auto">
           <table className="w-full text-left text-[13.5px]">
             <thead className="border-b border-slate-100 bg-slate-50/70 text-[12px] font-semibold text-slate-500">
@@ -198,7 +205,7 @@ export function AutomationsView({
         </section>
       )}
 
-      {tab === 'eval' && (
+      {activeTab === 'eval' && isFounder && (
         <div className="space-y-6">
           <div className="rounded-2xl border border-[#D8E5F8] bg-[#EEF4FF] px-5 py-3.5 text-[13px] text-slate-800">
             <strong className="text-[#081A38]">Two separate evaluation layers:</strong> Deterministic rule checks and live Gemini model evaluations are stored and reported separately so results are never blended.
@@ -212,7 +219,7 @@ export function AutomationsView({
                   Layer 1 · Live Gemini model evaluation
                 </h2>
                 <p className="text-[12.5px] text-slate-500 mt-0.5">
-                  Runs real Gemini classification &amp; structured extraction across 12 stratified scenarios, recording model, prompt version, retrieved citations, claim-grounding checks, and latency.
+                  Runs real Gemini classification &amp; structured extraction across 12 stratified scenarios, recording model, prompt version, retrieved citations, rule-based numeric/concession claim checks (not semantic NLI), and latency.
                 </p>
               </div>
               {isFounder && (

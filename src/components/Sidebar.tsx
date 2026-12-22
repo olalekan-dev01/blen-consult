@@ -84,6 +84,11 @@ export function Sidebar({
     .join('') || 'BC';
   const roleLabel = currentUser.role === 'founder' ? 'Founder / Admin' : 'Staff';
 
+  const isFounder = currentUser.role === 'founder';
+  const visibleNavItems = isFounder
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter((item) => item.id !== 'reports' && item.id !== 'settings');
+
   const navContent = (
     <div className="flex h-full flex-col bg-[#081A38] text-slate-200 select-none">
       <div className="flex items-center justify-between px-5 pt-6 pb-7">
@@ -99,7 +104,7 @@ export function Sidebar({
       </div>
 
       <nav className="flex-1 space-y-1 px-3 overflow-y-auto" aria-label="Main navigation">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeView === item.id;
           return (
@@ -130,28 +135,44 @@ export function Sidebar({
       </nav>
 
       <div className="mt-auto border-t border-white/10 px-4 py-4 space-y-2">
-        <button
-          type="button"
-          onClick={() => {
-            onSelect('settings');
-            onCloseMobile();
-          }}
-          className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/8 transition-colors"
-          aria-label="Open account and governance settings"
-        >
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-[14px] font-bold text-[#081A38]">
-            {initials}
-          </span>
-          <span className="flex-1 min-w-0 leading-snug">
-            <span className="block text-[14px] font-semibold text-white truncate">
-              {currentUser.fullName}
+        {isFounder ? (
+          <button
+            type="button"
+            onClick={() => {
+              onSelect('settings');
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left hover:bg-white/8 transition-colors"
+            aria-label="Open account and governance settings"
+          >
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-[14px] font-bold text-[#081A38]">
+              {initials}
             </span>
-            <span className="block text-[12.5px] font-medium text-slate-300 truncate">
-              {roleLabel}
+            <span className="flex-1 min-w-0 leading-snug">
+              <span className="block text-[14px] font-semibold text-white truncate">
+                {currentUser.fullName}
+              </span>
+              <span className="block text-[12.5px] font-medium text-slate-300 truncate">
+                {roleLabel}
+              </span>
             </span>
-          </span>
-          <ChevronDown className="h-4 w-4 text-slate-300 shrink-0" />
-        </button>
+            <ChevronDown className="h-4 w-4 text-slate-300 shrink-0" />
+          </button>
+        ) : (
+          <div className="flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white text-[14px] font-bold text-[#081A38]">
+              {initials}
+            </span>
+            <span className="flex-1 min-w-0 leading-snug">
+              <span className="block text-[14px] font-semibold text-white truncate">
+                {currentUser.fullName}
+              </span>
+              <span className="block text-[12.5px] font-medium text-slate-300 truncate">
+                {roleLabel}
+              </span>
+            </span>
+          </div>
+        )}
         <button
           type="button"
           onClick={onSignOut}

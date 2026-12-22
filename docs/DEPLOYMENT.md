@@ -18,12 +18,13 @@ cp .env.example .env
 
 | Variable | Purpose | Required |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | Neon PostgreSQL connection string (`?sslmode=require`) | Required for persistent Postgres + `pgvector` |
+| `DATABASE_URL` | Neon PostgreSQL connection string (`?sslmode=require`) | Required in production |
 | `GEMINI_API_KEY` | Server-side Gemini API key (`gemini-helium` & `gemini-embedding-2`) | Required for live AI & embeddings |
 | `APP_URL` | Public deployment URL | Optional |
 | `DATA_RETENTION_DAYS` | Default retention period in days (default `365`) | Optional |
 | `FOLLOWUP_RETRY_DAYS` | Days between Attempt 1 acceptance and scheduled Attempt 2 (default `2`) | Optional |
-| `SETUP_TOKEN` | Optional one-time bootstrap secret guarding `POST /api/auth/setup` | Optional |
+| `SETUP_TOKEN` | Bootstrap secret checked via `x-setup-token` on `POST /api/auth/setup` | **Required** when `NODE_ENV=production` |
+| `INBOUND_WEBHOOK_SECRET` | Shared secret (`x-webhook-secret`) guarding `POST /api/webhooks/inbound-email` | Required for inbound reply webhook |
 | `EMAIL_FROM_ADDRESS` / `EMAIL_API_KEY` | Transactional outbound email (Resend-compatible HTTPS API; both required to send) | Optional |
 | `EMAIL_API_URL` | Override HTTPS email provider endpoint (defaults to `https://api.resend.com/emails`) | Optional |
 | `CALENDAR_PROVIDER_URL` | Reserved for future external calendar sync (currently internal PostgreSQL scheduling only) | Reserved |
@@ -41,9 +42,9 @@ npm run dev
 On boot, `initDatabase()` automatically:
 1. Connects to Neon PostgreSQL via `DATABASE_URL` (strict TLS verification for remote hosts).
 2. Runs `CREATE EXTENSION IF NOT EXISTS vector`.
-3. Runs single-client transactional SQL migrations (`server/migrations.ts`, guarded by `pg_advisory_lock`) tracked in `schema_migrations`, bootstrapping the normalized relational schema (`users`, `sessions`, `clients`, `enquiries`, `consultations` + partial unique slot index, `follow_ups`, `knowledge_docs` + `vector(768)` column, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, `baseline_metrics`, and `outbound_messages` durable email outbox).
+3. Runs single-client transactional SQL migrations (`server/migrations.ts`, guarded by `pg_advisory_lock`) tracked in `schema_migrations`, bootstrapping the normalized relational schema (`users`, `sessions`, `clients`, `enquiries`, `consultations` + partial unique slot index, `follow_ups`, `knowledge_docs` + `vector(768)` column, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, `baseline_metrics`, `outbound_messages`, `inbound_replies`, and `rate_limits`).
 4. Inserts only neutral configuration defaults (`app_settings` row `1` and empty `baseline_metrics` row `1`).
-5. Cleans up expired rows in `sessions` and starts the cross-instance locked background scheduler (`server/scheduler.ts`), which also runs NDPA retention expiry sweeps (`enforceDataRetention`).
+5. Cleans up expired rows in `sessions` and starts the cross-instance locked background scheduler (`server/scheduler.ts`), which also dispatches due consultation reminders and runs NDPA retention expiry sweeps (`enforceDataRetention`).
 
 Open `http://localhost:3000` (routes directly to `/login` when signed out, `/dashboard` and `/dashboard/*` when signed in, or `/enquire` for public prospect intake). On first run, complete the **Founder / Admin Setup** form (this locks permanently once 1+ account exists).
 
@@ -55,7 +56,7 @@ npm run lint    # Strict TypeScript check (tsc --noEmit)
 npm run build   # Builds Vite SPA into dist/ and bundles Express server into server.js
 ```
 
-Continuous integration runs automatically on `push` / `pull_request` to `main` via `.github/workflows/ci.yml` (`oven-sh/setup-bun@v2` + `actions/setup-node@v4`, executing `bun install --frozen-lockfile`, `npm run lint`, `npm run test`, and `npm run build`).
+Continuous integration runs automatically on `push` / `pull_request` to `main` via `.github/workflows/ci.yml` (`oven-sh/setup-bun@v2` pinned to `bun-version: 1.4.5` + `actions/setup-node@v4`, executing `bun install --frozen-lockfile`, `npm run lint`, `npm run test`, and `npm run build`).
 
 ## 5. Production Build & Start
 
@@ -82,7 +83,8 @@ Expected response when Neon and Gemini are configured:
     "002_outbound_email_tracking",
     "003_evaluation_modes",
     "004_pgvector_knowledge_embeddings",
-    "005_outbound_messages_outbox"
+    "005_outbound_messages_outbox",
+    "006_security_integrity_hardening"
   ],
   "geminiConfigured": true,
   "workflowEngine": "langgraph_ready",

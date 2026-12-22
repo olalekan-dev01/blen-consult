@@ -258,6 +258,54 @@ const MIGRATIONS: MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: '006_security_integrity_hardening',
+    description: 'Add outbox lease columns/states, inbound_replies webhook log, and persistent rate_limits',
+    up: async (db) => {
+      await db.query(`
+        DO $$
+        DECLARE r RECORD;
+        BEGIN
+          FOR r IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON c.conrelid = t.oid
+            WHERE t.relname = 'outbound_messages' AND c.contype = 'c'
+          LOOP
+            EXECUTE 'ALTER TABLE outbound_messages DROP CONSTRAINT ' || quote_ident(r.conname);
+          END LOOP;
+        END $$;
+
+        ALTER TABLE outbound_messages
+          ADD CONSTRAINT outbound_messages_entity_type_check
+          CHECK (entity_type IN ('enquiry', 'followup', 'consultation_reminder'));
+
+        ALTER TABLE outbound_messages
+          ADD CONSTRAINT outbound_messages_status_check
+          CHECK (status IN ('pending', 'sending', 'accepted_by_provider', 'not_configured', 'failed', 'uncertain'));
+
+        ALTER TABLE outbound_messages ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+        ALTER TABLE outbound_messages ADD COLUMN IF NOT EXISTS claimed_by TEXT;
+
+        CREATE TABLE IF NOT EXISTS inbound_replies (
+          id TEXT PRIMARY KEY,
+          client_id TEXT,
+          client_email TEXT NOT NULL,
+          message_id TEXT NOT NULL UNIQUE,
+          subject TEXT NOT NULL DEFAULT '',
+          summary TEXT NOT NULL DEFAULT '',
+          received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS rate_limits (
+          bucket_key TEXT PRIMARY KEY,
+          count INTEGER NOT NULL,
+          window_start TIMESTAMPTZ NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 export async function runDatabaseMigrations(

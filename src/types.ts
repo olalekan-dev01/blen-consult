@@ -162,19 +162,32 @@ export interface KnowledgeDoc {
 export interface OutboundMessageRecord {
   id: string;
   idempotencyKey: string;
-  entityType: 'enquiry' | 'followup';
+  entityType: 'enquiry' | 'followup' | 'consultation_reminder';
   entityId: string;
   recipientEmail: string;
   subject: string;
   bodyText: string;
   senderName: string;
-  status: 'pending' | 'accepted_by_provider' | 'not_configured' | 'failed';
+  status: 'pending' | 'sending' | 'accepted_by_provider' | 'not_configured' | 'failed' | 'uncertain';
   providerId?: string;
   error?: string;
   attempts: number;
+  leaseExpiresAt?: string;
+  claimedBy?: string;
   createdAt: string;
   updatedAt: string;
   acceptedAt?: string;
+}
+
+export interface InboundReplyRecord {
+  id: string;
+  clientId?: string;
+  clientEmail: string;
+  messageId: string;
+  subject: string;
+  summary: string;
+  receivedAt: string;
+  createdAt: string;
 }
 
 export interface WorkflowNodeStep {
@@ -190,7 +203,7 @@ export interface WorkflowRunRecord {
   threadId: string;
   enquiryId?: string;
   label: string;
-  outcome: 'auto_handled' | 'needs_review' | 'escalated' | 'blocked_injection' | 'opted_out' | 'booked' | 'error';
+  outcome: 'auto_handled' | 'approved_queued' | 'delivery_failed' | 'needs_review' | 'escalated' | 'blocked_injection' | 'opted_out' | 'booked' | 'error';
   autonomyLevel: AutonomyLevel;
   confidence: number;
   steps: WorkflowNodeStep[];
@@ -326,6 +339,7 @@ export interface AuthUser {
 
 export interface AuthStatusPayload {
   needsSetup: boolean;
+  setupRequiresToken?: boolean;
   user: AuthUser | null;
 }
 

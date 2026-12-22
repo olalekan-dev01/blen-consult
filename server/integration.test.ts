@@ -16,9 +16,9 @@ let schedulerMod: typeof import('./scheduler');
 
 async function api(
   pathname: string,
-  options: { method?: string; token?: string; body?: unknown } = {}
-): Promise<{ status: number; json: Record<string, unknown> }> {
-  const headers: Record<string, string> = {};
+  options: { method?: string; token?: string; headers?: Record<string, string>; body?: unknown } = {}
+): Promise<{ status: number; json: Record<string, unknown>; setCookie: string | null }> {
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
@@ -28,7 +28,7 @@ async function api(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  return { status: res.status, json };
+  return { status: res.status, json, setCookie: res.headers.get('set-cookie') };
 }
 
 describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integration', { concurrency: false }, () => {
@@ -86,6 +86,39 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
 
     const retentionUnauth = await api('/api/retention/enforce', { method: 'POST' });
     assert.equal(retentionUnauth.status, 401);
+  });
+
+  it('fails closed on /api/auth/setup when NODE_ENV=production lacks SETUP_TOKEN or has mismatched token', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevSetupToken = process.env.SETUP_TOKEN;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.SETUP_TOKEN = '';
+      const blockedNoSecret = await api('/api/auth/setup', {
+        method: 'POST',
+        body: {
+          fullName: 'Prod Attacker',
+          email: 'attacker@blenconsult.test',
+          password: 'StrongPassword123!',
+        },
+      });
+      assert.equal(blockedNoSecret.status, 403);
+
+      process.env.SETUP_TOKEN = 'bootstrap-secret-123';
+      const blockedWrongToken = await api('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'x-setup-token': 'wrong-secret' },
+        body: {
+          fullName: 'Prod Attacker',
+          email: 'attacker@blenconsult.test',
+          password: 'StrongPassword123!',
+        },
+      });
+      assert.equal(blockedWrongToken.status, 403);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      process.env.SETUP_TOKEN = prevSetupToken;
+    }
   });
 
   it('enforces single-winner concurrent first-run Founder setup and supports login & logout invalidation', async () => {
@@ -296,8 +329,57 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
     delete process.env.EMAIL_API_URL;
   });
 
-  it('prevents double-booked consultations with 409 Conflict and allows cancelled slot reuse', async () => {
+  it('validates dates, hours, NDPA consent, interval overlaps, and real reminder dispatch', async () => {
     const slotDate = '2026-12-28';
+
+    // Invalid calendar date rejected
+    const badDate = await api('/api/consultations', {
+      method: 'POST',
+      token: staffToken,
+      body: {
+        clientName: 'Bad Date Client',
+        clientEmail: 'baddate@test.com',
+        title: 'Discovery',
+        date: '2026-02-30',
+        time: '10:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(badDate.status, 400);
+
+    // Off-hours / duration overflow beyond workingHoursEnd rejected
+    const badHours = await api('/api/consultations', {
+      method: 'POST',
+      token: staffToken,
+      body: {
+        clientName: 'Late Slot',
+        clientEmail: 'late@test.com',
+        title: 'Discovery',
+        date: slotDate,
+        time: '16:00',
+        durationMinutes: 120,
+        consentGiven: true,
+      },
+    });
+    assert.equal(badHours.status, 400);
+
+    // New client without explicit NDPA consent rejected transactionally
+    const missingConsent = await api('/api/consultations', {
+      method: 'POST',
+      token: staffToken,
+      body: {
+        clientName: 'No Consent Contact',
+        clientEmail: 'noconsent@ade.test',
+        title: 'AI Discovery Call',
+        date: slotDate,
+        time: '09:00',
+        durationMinutes: 45,
+      },
+    });
+    assert.equal(missingConsent.status, 400);
+
+    // Book 09:00 for 180 minutes (09:00-12:00); reminderSent must start false
     const firstBook = await api('/api/consultations', {
       method: 'POST',
       token: staffToken,
@@ -306,28 +388,33 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
         clientEmail: 'kemi@ade.test',
         title: 'AI Discovery Call',
         date: slotDate,
-        time: '10:00',
-        durationMinutes: 45,
+        time: '09:00',
+        durationMinutes: 180,
         bookedAutomatically: false,
+        consentGiven: true,
       },
     });
     assert.equal(firstBook.status, 201);
-    const firstId = (firstBook.json.consultation as { id: string }).id;
+    const bookedConsultation = firstBook.json.consultation as { id: string; reminderSent: boolean };
+    assert.equal(bookedConsultation.reminderSent, false);
+    const firstId = bookedConsultation.id;
 
-    const doubleBook = await api('/api/consultations', {
+    // 10:00 overlaps 09:00 (180m) and must reject with 409 Conflict
+    const overlapBook = await api('/api/consultations', {
       method: 'POST',
       token: founderToken,
       body: {
         clientName: 'Chidi Eze',
         clientEmail: 'chidi@eze.test',
-        title: 'Second Attempt Same Slot',
+        title: 'Overlapping Attempt',
         date: slotDate,
         time: '10:00',
         durationMinutes: 45,
         bookedAutomatically: false,
+        consentGiven: true,
       },
     });
-    assert.equal(doubleBook.status, 409);
+    assert.equal(overlapBook.status, 409);
 
     const cancelRes = await api(`/api/consultations/${firstId}`, {
       method: 'PATCH',
@@ -347,6 +434,7 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
         time: '10:00',
         durationMinutes: 45,
         bookedAutomatically: false,
+        consentGiven: true,
       },
     });
     assert.equal(rebookRes.status, 201);
@@ -700,5 +788,414 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
       process.env.EMAIL_API_KEY = '';
       process.env.EMAIL_FROM_ADDRESS = '';
     }
+  });
+
+  it('persists sessions via HttpOnly cookie with CSRF checks and redacts Founder data from Staff', async () => {
+    const staffLogin = await api('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'staff@blenconsult.test', password: 'StaffPassword123!' },
+    });
+    assert.equal(staffLogin.status, 200);
+    assert.ok(staffLogin.setCookie?.includes('blen_session='));
+    assert.ok(staffLogin.setCookie?.includes('HttpOnly'));
+
+    const cookiePair = staffLogin.setCookie!.split(';')[0];
+
+    // Refresh restoration check via /api/auth/status + /api/workspace with cookie only
+    const statusWithCookie = await api('/api/auth/status', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(statusWithCookie.status, 200);
+    assert.equal((statusWithCookie.json.user as { email: string }).email, 'staff@blenconsult.test');
+
+    const staffWs = await api('/api/workspace', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(staffWs.status, 200);
+    assert.deepEqual(staffWs.json.auditEvents, []);
+    assert.deepEqual(staffWs.json.evalScenarios, []);
+    assert.equal(staffWs.json.latestEvaluation, null);
+    assert.equal(staffWs.json.latestLiveEvaluation, null);
+    assert.equal((staffWs.json.baseline as { founderAdminHoursPerWeek: unknown }).founderAdminHoursPerWeek, null);
+
+    // Cookie mutation without Origin or X-Requested-With is blocked (403 CSRF)
+    const csrfBlocked = await api('/api/followups/tick', {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    // Cookie mutation with X-Requested-With succeeds
+    const csrfAllowed = await api('/api/followups/tick', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    assert.equal(csrfAllowed.status, 200);
+
+    // Staff cannot run Founder-only evaluation endpoints
+    const staffEval = await api('/api/evaluations/run', {
+      method: 'POST',
+      token: staffToken,
+    });
+    assert.equal(staffEval.status, 403);
+  });
+
+  it('prevents outbox race conditions with atomic sending lease and marks timeouts as uncertain', async () => {
+    const originalFetch = globalThis.fetch;
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+
+    let releaseFirstSend!: () => void;
+    const firstSendGate = new Promise<void>((resolve) => {
+      releaseFirstSend = resolve;
+    });
+    let calls = 0;
+
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          calls += 1;
+          if (calls === 1) {
+            await firstSendGate;
+            return new Response(JSON.stringify({ id: 'lease-ok-1' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          // Simulate ambiguous upstream timeout/502
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const p1 = emailMod.dispatchEmailWithOutbox({
+        idempotencyKey: 'race:key:1',
+        entityType: 'enquiry',
+        entityId: 'enq-race-1',
+        to: 'race@client.test',
+        subject: 'Race test',
+        text: 'Hello',
+        senderName: 'BLEN',
+      });
+
+      // Give event loop a tick so p1 acquires 'sending' lease before p2 checks
+      await new Promise((r) => setTimeout(r, 15));
+      const p2 = await emailMod.dispatchEmailWithOutbox({
+        idempotencyKey: 'race:key:1',
+        entityType: 'enquiry',
+        entityId: 'enq-race-1',
+        to: 'race@client.test',
+        subject: 'Race test',
+        text: 'Hello',
+        senderName: 'BLEN',
+      });
+      assert.equal(p2.ok, false);
+      assert.equal(p2.status, 'in_flight');
+
+      releaseFirstSend();
+      const res1 = await p1;
+      assert.equal(res1.ok, true);
+      assert.equal(calls, 1);
+
+      // Ambiguous 502 response marks message as 'uncertain' and blocks blind replay
+      const uncertainRes1 = await emailMod.dispatchEmailWithOutbox({
+        idempotencyKey: 'uncertain:key:1',
+        entityType: 'enquiry',
+        entityId: 'enq-uncertain-1',
+        to: 'uncertain@client.test',
+        subject: 'Uncertain test',
+        text: 'Hello',
+        senderName: 'BLEN',
+      });
+      assert.equal(uncertainRes1.ok, false);
+      assert.equal(uncertainRes1.status, 'uncertain');
+
+      const uncertainReplay = await emailMod.dispatchEmailWithOutbox({
+        idempotencyKey: 'uncertain:key:1',
+        entityType: 'enquiry',
+        entityId: 'enq-uncertain-1',
+        to: 'uncertain@client.test',
+        subject: 'Uncertain test',
+        text: 'Hello',
+        senderName: 'BLEN',
+      });
+      assert.equal(uncertainReplay.ok, false);
+      assert.equal(uncertainReplay.status, 'uncertain');
+      assert.equal(calls, 2);
+    } finally {
+      releaseFirstSend?.();
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+    }
+  });
+
+  it('holds ungrounded production AI drafts via rule-based claim verification even under high_autonomy', async () => {
+    const originalFetch = globalThis.fetch;
+    await api('/api/settings', {
+      method: 'PATCH',
+      token: founderToken,
+      body: { autonomyLevel: 'high_autonomy' },
+    });
+
+    process.env.GEMINI_API_KEY = 'fake-gemini-key-for-claim-test';
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('generativelanguage.googleapis.com')) {
+          if (url.includes(':embedContent')) {
+            return new Response(JSON.stringify({ embedding: { values: [0.1, 0.2, 0.3] } }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          // Return an unverified numeric pricing claim NOT in approved docs (Interactions API response shape)
+          return new Response(
+            JSON.stringify({
+              id: 'int-claim-test',
+              status: 'completed',
+              steps: [
+                {
+                  type: 'model_output',
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        category: 'service_info',
+                        urgency: 'medium',
+                        need: 'Retainer fee details',
+                        missingFields: [],
+                        sensitiveAction: false,
+                        confidence: 0.96,
+                        aiRecommendation: 'Reply with retainer overview',
+                        draftReply: 'Our special audit package costs $399 with a 35% discount.',
+                      }),
+                    },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const enqRes = await api('/api/enquiries', {
+        method: 'POST',
+        token: founderToken,
+        body: {
+          clientName: 'Claim Check Prospect',
+          clientEmail: 'claimcheck@client.test',
+          channel: 'website_form',
+          subject: 'Retainer pricing question',
+          message: 'Tell me about your operational workflow audits and advisory retainers.',
+          consentGiven: true,
+        },
+      });
+      assert.equal(enqRes.status, 201);
+      const savedEnq = enqRes.json.enquiry as { status: string; sensitiveAction: boolean };
+      const savedRun = enqRes.json.workflowRun as { modelUsed?: string };
+      assert.equal(savedRun.modelUsed, 'gemini-helium');
+      assert.notEqual(savedEnq.status, 'auto_handled');
+      assert.notEqual(savedEnq.status, 'approved_queued');
+      assert.equal(savedEnq.sensitiveAction, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.GEMINI_API_KEY = '';
+      await api('/api/settings', {
+        method: 'PATCH',
+        token: founderToken,
+        body: { autonomyLevel: 'balanced' },
+      });
+    }
+  });
+
+  it('authenticates /api/webhooks/inbound-email, stops Attempt 2 automatically, dispatches due consultation reminders, and purges aged outbox/inbound records', async () => {
+    // 1. Missing webhook secret -> 503 fail closed
+    process.env.INBOUND_WEBHOOK_SECRET = '';
+    const unconfWebhook = await api('/api/webhooks/inbound-email', {
+      method: 'POST',
+      body: {
+        fromEmail: 'reply@prospect.test',
+        messageId: 'msg-001',
+        subject: 'Re: Follow-up',
+      },
+    });
+    assert.equal(unconfWebhook.status, 503);
+
+    // 2. Seed client with active Attempt 1 follow-up AND consultation scheduled for today
+    const today = new Date().toISOString().slice(0, 10);
+    await dbMod.upsertClient({
+      id: 'cl-webhook-1',
+      name: 'Bola Replies',
+      email: 'bola@replies.test',
+      company: 'Replies Co',
+      stage: 'awaiting_followup',
+      interest: 'Advisory',
+      consentGiven: true,
+      consentTimestamp: new Date().toISOString(),
+      optedOut: false,
+      sourceChannel: 'email',
+      notes: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    await dbMod.insertFollowUp({
+      id: 'fu-webhook-1',
+      clientId: 'cl-webhook-1',
+      clientName: 'Bola Replies',
+      clientEmail: 'bola@replies.test',
+      subject: 'Attempt 2 check-in',
+      draftMessage: 'Checking in again.',
+      dueDate: today,
+      unansweredCount: 1,
+      maxAttempts: 2,
+      status: 'due',
+      createdAt: new Date(Date.now() - 3600_000).toISOString(),
+    });
+
+    const todayBooking = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientName: 'Zainab Today',
+        clientEmail: 'zainab@today.test',
+        title: 'Same-day Discovery',
+        date: today,
+        time: '15:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(todayBooking.status, 201);
+    const todayConId = (todayBooking.json.consultation as { id: string }).id;
+
+    // Wrong secret rejected with 401
+    process.env.INBOUND_WEBHOOK_SECRET = 'whsec-super-secret';
+    const badSecret = await api('/api/webhooks/inbound-email', {
+      method: 'POST',
+      headers: { 'x-webhook-secret': 'bad' },
+      body: {
+        fromEmail: 'bola@replies.test',
+        messageId: 'msg-inbound-bola-1',
+        subject: 'Re: Attempt 2 check-in',
+      },
+    });
+    assert.equal(badSecret.status, 401);
+
+    // Valid inbound webhook logs reply and stops Attempt 2 automatically
+    const validWebhook = await api('/api/webhooks/inbound-email', {
+      method: 'POST',
+      headers: { 'x-webhook-secret': 'whsec-super-secret' },
+      body: {
+        fromEmail: 'bola@replies.test',
+        messageId: 'msg-inbound-bola-1',
+        subject: 'Re: Attempt 2 check-in',
+        summary: 'Client confirmed interest by email reply.',
+      },
+    });
+    assert.equal(validWebhook.status, 200);
+    assert.equal(validWebhook.json.stoppedFollowUps, 1);
+
+    // Now run scheduler tick with mocked provider: Bola is skipped (no email sent), Zainab receives real consultation reminder
+    const originalFetch = globalThis.fetch;
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+    const sentTo: string[] = [];
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { to?: string | string[] };
+          const recipients = Array.isArray(parsedBody.to)
+            ? parsedBody.to
+            : parsedBody.to
+              ? [parsedBody.to]
+              : [];
+          sentTo.push(...recipients);
+          return new Response(JSON.stringify({ id: `rem-${sentTo.length}` }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const tick = await schedulerMod.runFollowUpSchedulerTick('Webhook & Reminder Test');
+      assert.equal(sentTo.includes('bola@replies.test'), false);
+      assert.equal(sentTo.includes('zainab@today.test'), true);
+      assert.equal(tick.remindersSent >= 1, true);
+
+      const wsAfter = await api('/api/workspace', { token: founderToken });
+      const zainabCon = (wsAfter.json.consultations as Array<{ id: string; reminderSent: boolean }>).find(
+        (c) => c.id === todayConId
+      );
+      assert.equal(zainabCon?.reminderSent, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+      process.env.INBOUND_WEBHOOK_SECRET = '';
+    }
+
+    // Retention sweep deletes aged inbound_replies & settled outbound_messages
+    const oldIso = new Date(Date.now() - 400 * 86_400_000).toISOString();
+    await dbMod.recordInboundReply({
+      fromEmail: 'old@prospect.test',
+      messageId: 'msg-very-old',
+      subject: 'Old reply',
+      summary: 'Old reply summary',
+      receivedAt: oldIso,
+    });
+    const claimOld = await dbMod.claimOutboundDispatch({
+      idempotencyKey: 'old:outbox:retention',
+      entityType: 'enquiry',
+      entityId: 'enq-old',
+      recipientEmail: 'old@prospect.test',
+      subject: 'Old',
+      bodyText: 'Old',
+      senderName: 'BLEN',
+    });
+    if (claimOld.outcome === 'claimed') {
+      await dbMod.finalizeOutboundResult('old:outbox:retention', {
+        status: 'accepted_by_provider',
+        providerId: 'prov-old',
+        acceptedAt: oldIso,
+      });
+    }
+    // Age the outbound record in local store via retention test helper using raw file backdate
+    const storeFile = path.join(tmpDir, 'blen-normalized.json');
+    const storeJson = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as {
+      outboundMessages: Array<{ idempotencyKey: string; updatedAt: string; createdAt: string }>;
+      inboundReplies: Array<{ messageId: string; receivedAt: string; createdAt: string }>;
+    };
+    for (const msg of storeJson.outboundMessages) {
+      if (msg.idempotencyKey === 'old:outbox:retention') {
+        msg.createdAt = oldIso;
+        msg.updatedAt = oldIso;
+      }
+    }
+    for (const rep of storeJson.inboundReplies) {
+      if (rep.messageId === 'msg-very-old') {
+        rep.receivedAt = oldIso;
+        rep.createdAt = oldIso;
+      }
+    }
+    fs.writeFileSync(storeFile, JSON.stringify(storeJson, null, 2));
+    dbMod.reloadLocalStoreFromDisk();
+
+    const sweepRes = await api('/api/retention/enforce', {
+      method: 'POST',
+      token: founderToken,
+    });
+    assert.equal(sweepRes.status, 200);
+    const sweepData = sweepRes.json.sweep as {
+      outboundMessagesDeleted: number;
+      inboundRepliesDeleted: number;
+    };
+    assert.equal(sweepData.outboundMessagesDeleted >= 1, true);
+    assert.equal(sweepData.inboundRepliesDeleted >= 1, true);
   });
 });

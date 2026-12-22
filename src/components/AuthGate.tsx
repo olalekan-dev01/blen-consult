@@ -4,15 +4,22 @@ import { BlenLogo } from './Sidebar';
 
 interface AuthGateProps {
   needsSetup: boolean;
-  onAuthSuccess: (token: string, workspace: unknown) => void;
+  setupRequiresToken?: boolean;
+  onAuthSuccess: (token: string | null, workspace: unknown) => void;
   onOpenPublicForm: () => void;
 }
 
-export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGateProps) {
+export function AuthGate({
+  needsSetup,
+  setupRequiresToken = false,
+  onAuthSuccess,
+  onOpenPublicForm,
+}: AuthGateProps) {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -29,6 +36,10 @@ export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGa
         setError('Passwords do not match.');
         return;
       }
+      if (setupRequiresToken && !setupToken.trim()) {
+        setError('Setup bootstrap token is required in this environment.');
+        return;
+      }
     }
 
     setBusy(true);
@@ -37,10 +48,18 @@ export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGa
       const body = needsSetup
         ? { fullName: fullName.trim(), email: email.trim(), password }
         : { email: email.trim(), password };
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (needsSetup && setupToken.trim()) {
+        headers['x-setup-token'] = setupToken.trim();
+      }
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify(body),
       });
       const json = await res.json();
@@ -48,7 +67,7 @@ export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGa
         setError(json.error || 'Authentication failed.');
         return;
       }
-      onAuthSuccess(json.token, json.workspace);
+      onAuthSuccess(json.token ?? null, json.workspace);
     } catch (err) {
       setError((err as Error)?.message ?? 'Unable to connect to server.');
     } finally {
@@ -168,6 +187,23 @@ export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGa
               </div>
             )}
 
+            {needsSetup && setupRequiresToken && (
+              <div>
+                <label htmlFor="auth-setup-token" className="block text-[13px] font-semibold text-slate-700">
+                  Bootstrap setup token
+                </label>
+                <input
+                  id="auth-setup-token"
+                  type="password"
+                  required
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                  placeholder="Enter server SETUP_TOKEN"
+                  className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-[14px] text-slate-900 focus:border-[#0B63E5] focus:ring-2 focus:ring-[#0B63E5]/15 outline-none"
+                />
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={busy}
@@ -186,7 +222,7 @@ export function AuthGate({ needsSetup, onAuthSuccess, onOpenPublicForm }: AuthGa
           <div className="mt-5 flex items-center gap-2 rounded-xl bg-slate-50 px-3.5 py-2.5 text-[12px] text-slate-600 border border-slate-100">
             <ShieldCheck className="h-4 w-4 text-[#16A34A] shrink-0" />
             <span>
-              Passwords are stored with scrypt hashing. Session tokens are kept in memory only and cleared when you sign out.
+              Passwords are stored with scrypt hashing. Sessions persist via HttpOnly cookies protected against CSRF and are cleared when you sign out.
             </span>
           </div>
         </div>

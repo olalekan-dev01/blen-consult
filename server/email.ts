@@ -1,4 +1,4 @@
-import { finalizeOutboundResult, preparePendingOutbound } from './db';
+import { claimOutboundDispatch, finalizeOutboundResult } from './db';
 
 const DEFAULT_EMAIL_API_URL = 'https://api.resend.com/emails';
 
@@ -8,6 +8,7 @@ export interface SendEmailInput {
   text: string;
   senderName: string;
   replyTo?: string;
+  idempotencyKey?: string;
 }
 
 export type SendEmailResult =
@@ -19,13 +20,9 @@ export type SendEmailResult =
     }
   | {
       ok: false;
-      status: 'not_configured';
+      status: 'not_configured' | 'in_flight' | 'uncertain' | 'failed';
       error: string;
-    }
-  | {
-      ok: false;
-      status: 'failed';
-      error: string;
+      uncertain?: boolean;
     };
 
 function resolveEmailEndpoint(): string | null {
@@ -61,9 +58,9 @@ export function isEmailProviderConfigured(): boolean {
 
 /**
  * Sends a transactional email through an HTTPS email provider API (Resend-compatible).
- * Never simulates delivery: returns `not_configured` when credentials are absent
- * and `failed` if the provider rejects or the network request errors.
- * Note: HTTP 2xx confirms provider acceptance for delivery, not recipient inbox placement.
+ * Never simulates delivery: returns `not_configured` when credentials are absent,
+ * `failed` on HTTP 4xx rejections, and `uncertain` if HTTP 5xx or a network timeout
+ * occurs after the HTTP request leaves the server.
  */
 export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmailResult> {
   const apiKey = process.env.EMAIL_API_KEY?.trim();
@@ -89,12 +86,17 @@ export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmai
   const fromHeader = `${safeSender} <${fromAddress}>`;
 
   try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    };
+    if (input.idempotencyKey) {
+      headers['Idempotency-Key'] = input.idempotencyKey;
+    }
+
     const response = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         from: fromHeader,
         to: [input.to.trim()],
@@ -114,10 +116,12 @@ export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmai
       } catch {
         // Keep HTTP status detail
       }
+      const isUncertain = response.status >= 500;
       return {
         ok: false,
-        status: 'failed',
+        status: isUncertain ? 'uncertain' : 'failed',
         error: detail.slice(0, 280),
+        uncertain: isUncertain,
       };
     }
 
@@ -138,20 +142,21 @@ export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmai
   } catch (err) {
     return {
       ok: false,
-      status: 'failed',
+      status: 'uncertain',
       error: ((err as Error)?.message || 'Email provider request failed.').slice(0, 280),
+      uncertain: true,
     };
   }
 }
 
 /**
- * Durable DB-first outbound email dispatch guarded by an idempotency key.
- * Persists pending outbox row BEFORE calling the network provider so crashes or
- * duplicate retries never send the same message twice.
+ * Atomic lease-guarded outbound email dispatch using transactional row locking
+ * and provider Idempotency-Key headers so concurrent workers never send duplicates
+ * and network timeouts mark uncertain status pending reconciliation.
  */
 export async function dispatchEmailWithOutbox(params: {
   idempotencyKey: string;
-  entityType: 'enquiry' | 'followup';
+  entityType: 'enquiry' | 'followup' | 'consultation_reminder';
   entityId: string;
   to: string;
   subject: string;
@@ -159,7 +164,7 @@ export async function dispatchEmailWithOutbox(params: {
   senderName: string;
   replyTo?: string;
 }): Promise<SendEmailResult & { deduplicated?: boolean }> {
-  const outbox = await preparePendingOutbound({
+  const claim = await claimOutboundDispatch({
     idempotencyKey: params.idempotencyKey,
     entityType: params.entityType,
     entityId: params.entityId,
@@ -169,13 +174,31 @@ export async function dispatchEmailWithOutbox(params: {
     senderName: params.senderName,
   });
 
-  if (outbox.status === 'accepted_by_provider' && outbox.providerId && outbox.acceptedAt) {
+  if (claim.outcome === 'already_accepted') {
     return {
       ok: true,
       status: 'sent',
-      providerId: outbox.providerId,
-      sentAt: outbox.acceptedAt,
+      providerId: claim.record.providerId || `dedup-${claim.record.id}`,
+      sentAt: claim.record.acceptedAt || claim.record.updatedAt,
       deduplicated: true,
+    };
+  }
+
+  if (claim.outcome === 'in_flight') {
+    return {
+      ok: false,
+      status: 'in_flight',
+      error: 'Dispatch is already in progress by another worker; duplicate send blocked.',
+    };
+  }
+
+  if (claim.outcome === 'uncertain') {
+    return {
+      ok: false,
+      status: 'uncertain',
+      uncertain: true,
+      error:
+        'Previous dispatch ended in an uncertain state after network timeout; verify provider logs before re-sending.',
     };
   }
 
@@ -185,6 +208,7 @@ export async function dispatchEmailWithOutbox(params: {
     text: params.text,
     senderName: params.senderName,
     replyTo: params.replyTo,
+    idempotencyKey: params.idempotencyKey,
   });
 
   if (result.ok) {
@@ -193,9 +217,14 @@ export async function dispatchEmailWithOutbox(params: {
       providerId: result.providerId,
       acceptedAt: result.sentAt,
     });
+  } else if (result.status === 'uncertain' || result.uncertain) {
+    await finalizeOutboundResult(params.idempotencyKey, {
+      status: 'uncertain',
+      error: result.error,
+    });
   } else {
     await finalizeOutboundResult(params.idempotencyKey, {
-      status: result.status,
+      status: result.status === 'not_configured' ? 'not_configured' : 'failed',
       error: result.error,
     });
   }

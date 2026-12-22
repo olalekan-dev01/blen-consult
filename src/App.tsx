@@ -116,6 +116,7 @@ export default function App() {
   // Bearer session token is kept strictly in React memory (never localStorage/sessionStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState<boolean>(false);
+  const [setupRequiresToken, setSetupRequiresToken] = useState<boolean>(false);
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -143,10 +144,15 @@ export default function App() {
   const authFetch = useCallback(
     async (url: string, init: RequestInit = {}): Promise<Response> => {
       const headers = new Headers(init.headers);
+      headers.set('X-Requested-With', 'XMLHttpRequest');
       if (authToken) {
         headers.set('Authorization', `Bearer ${authToken}`);
       }
-      const res = await fetch(url, { ...init, headers });
+      const res = await fetch(url, {
+        ...init,
+        credentials: 'same-origin',
+        headers,
+      });
       if (res.status === 401) {
         setAuthToken(null);
         setWorkspace(null);
@@ -159,10 +165,21 @@ export default function App() {
 
   const checkAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/status');
+      const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
       if (!res.ok) throw new Error('Unable to reach BLEN Consult server.');
       const status = (await res.json()) as AuthStatusPayload;
       setNeedsSetup(status.needsSetup);
+      setSetupRequiresToken(Boolean(status.setupRequiresToken));
+      if (status.user) {
+        const wsRes = await fetch('/api/workspace', {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        if (wsRes.ok) {
+          const wsPayload = (await wsRes.json()) as WorkspacePayload;
+          setWorkspace(wsPayload);
+        }
+      }
       setError(null);
     } catch (err) {
       setError((err as Error)?.message ?? 'Connection failed.');
@@ -201,22 +218,37 @@ export default function App() {
 
   useEffect(() => {
     if (loading || isPublicEnquirePath(pathname)) return;
-    if (!authToken || !workspace) {
+    if (!workspace) {
       if (pathname === '/' || (!pathToView(pathname) && pathname !== '/login')) {
         navigatePath('/login', true);
       }
       return;
     }
+    if (
+      workspace.currentUser.role !== 'founder' &&
+      (activeView === 'reports' || activeView === 'settings')
+    ) {
+      setActiveView('overview');
+      navigatePath(VIEW_TO_PATH.overview, true);
+      return;
+    }
     if (pathname === '/' || pathname === '/login' || !pathToView(pathname)) {
       navigatePath(VIEW_TO_PATH[activeView], true);
     }
-  }, [activeView, authToken, loading, navigatePath, pathname, workspace]);
+  }, [activeView, loading, navigatePath, pathname, workspace]);
 
-  function handleAuthSuccess(token: string, wsPayload: unknown) {
+  function handleAuthSuccess(token: string | null, wsPayload: unknown) {
+    const loadedWorkspace = wsPayload as WorkspacePayload;
     setAuthToken(token);
-    setWorkspace(wsPayload as WorkspacePayload);
+    setWorkspace(loadedWorkspace);
     setNeedsSetup(false);
-    const requestedView = pathToView(pathname) ?? 'overview';
+    let requestedView = pathToView(pathname) ?? 'overview';
+    if (
+      loadedWorkspace.currentUser.role !== 'founder' &&
+      (requestedView === 'reports' || requestedView === 'settings')
+    ) {
+      requestedView = 'overview';
+    }
     setActiveView(requestedView);
     navigatePath(VIEW_TO_PATH[requestedView], true);
     setError(null);
@@ -224,12 +256,13 @@ export default function App() {
 
   async function handleSignOut() {
     try {
-      if (authToken) {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-      }
+      const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+      });
     } finally {
       setAuthToken(null);
       setWorkspace(null);
@@ -331,6 +364,7 @@ export default function App() {
     time: string;
     durationMinutes: number;
     bookedAutomatically: boolean;
+    consentGiven?: boolean;
     notes?: string;
   }): Promise<boolean> {
     try {
@@ -597,6 +631,8 @@ export default function App() {
         (s?.enquiriesDeleted ?? 0) +
         (s?.followUpsDeleted ?? 0) +
         (s?.consultationsDeleted ?? 0) +
+        (s?.outboundMessagesDeleted ?? 0) +
+        (s?.inboundRepliesDeleted ?? 0) +
         (s?.clientsDeleted ?? 0);
       showToast(
         total > 0
@@ -623,7 +659,7 @@ export default function App() {
   if (isPublicEnquirePath(pathname)) {
     return (
       <PublicEnquiryPage
-        onGoToPortal={() => navigatePath(authToken && workspace ? VIEW_TO_PATH[activeView] : '/login')}
+        onGoToPortal={() => navigatePath(workspace ? VIEW_TO_PATH[activeView] : '/login')}
       />
     );
   }
@@ -657,10 +693,11 @@ export default function App() {
     );
   }
 
-  if (!authToken || !workspace) {
+  if (!workspace) {
     return (
       <AuthGate
         needsSetup={needsSetup}
+        setupRequiresToken={setupRequiresToken}
         onAuthSuccess={handleAuthSuccess}
         onOpenPublicForm={() => navigatePath('/enquire')}
       />

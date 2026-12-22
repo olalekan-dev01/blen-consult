@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Calendar, CheckCircle2, Clock, Plus, X } from 'lucide-react';
-import { BUSINESS_SLOTS, getAvailableSlotsForDate } from '../lib/domain';
+import { BUSINESS_SLOTS, getAvailableSlotsForDate, isSlotAvailable } from '../lib/domain';
 import type { ConsultationRecord, WorkspacePayload } from '../types';
 
 interface ConsultationsViewProps {
@@ -13,6 +13,7 @@ interface ConsultationsViewProps {
     time: string;
     durationMinutes: number;
     bookedAutomatically: boolean;
+    consentGiven?: boolean;
     notes?: string;
   }) => Promise<boolean>;
   onUpdateStatus: (id: string, status: ConsultationRecord['status']) => Promise<void>;
@@ -25,12 +26,20 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
   const [clientEmail, setClientEmail] = useState('');
   const [title, setTitle] = useState('Discovery consultation');
   const [slotTime, setSlotTime] = useState('11:00');
+  const [durationMinutes, setDurationMinutes] = useState(45);
   const [bookedAutomatically, setBookedAutomatically] = useState(false);
+  const [consentGiven, setConsentGiven] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const openSlots = useMemo(
-    () => getAvailableSlotsForDate(selectedDate, workspace.consultations),
-    [selectedDate, workspace.consultations]
+    () => getAvailableSlotsForDate(selectedDate, workspace.consultations, durationMinutes),
+    [selectedDate, workspace.consultations, durationMinutes]
+  );
+
+  const normalizedEmail = clientEmail.trim().toLowerCase();
+  const isExistingClient = useMemo(
+    () => workspace.clients.some((c) => c.email.trim().toLowerCase() === normalizedEmail),
+    [workspace.clients, normalizedEmail]
   );
 
   const sortedConsultations = useMemo(
@@ -50,13 +59,15 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
       title: title.trim(),
       date: selectedDate,
       time: slotTime,
-      durationMinutes: 45,
+      durationMinutes,
       bookedAutomatically,
+      consentGiven: isExistingClient ? true : consentGiven,
     });
     setSubmitting(false);
     if (ok) {
       setClientName('');
       setClientEmail('');
+      setConsentGiven(false);
       setShowBookModal(false);
     }
   }
@@ -102,27 +113,32 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
         </div>
         <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {BUSINESS_SLOTS.map((slot) => {
-            const booked = workspace.consultations.find(
+            const directBooking = workspace.consultations.find(
               (c) => c.date === selectedDate && c.time === slot && c.status !== 'cancelled'
             );
+            const slotFree = isSlotAvailable(selectedDate, slot, workspace.consultations, 45);
             return (
               <button
                 key={slot}
                 type="button"
-                disabled={Boolean(booked)}
+                disabled={!slotFree}
                 onClick={() => {
                   setSlotTime(slot);
                   setShowBookModal(true);
                 }}
                 className={`rounded-xl border px-3 py-3 text-left transition-colors ${
-                  booked
+                  !slotFree
                     ? 'border-slate-200 bg-slate-100 text-slate-500 cursor-not-allowed'
                     : 'border-[#C9DCFA] bg-[#F1F6FF] text-[#0B4DA2] hover:bg-[#E2EEFF]'
                 }`}
               >
                 <div className="font-mono text-[14.5px] font-semibold tabular-nums">{slot}</div>
                 <div className="mt-1 text-[12px] truncate">
-                  {booked ? `Booked · ${booked.clientName}` : 'Available'}
+                  {directBooking
+                    ? `Booked · ${directBooking.clientName}`
+                    : !slotFree
+                      ? 'Overlaps session'
+                      : 'Available'}
                 </div>
               </button>
             );
@@ -143,7 +159,7 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
               <th className="px-4 py-3">Client</th>
               <th className="px-4 py-3">Session</th>
               <th className="px-4 py-3">Booking mode</th>
-              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3">Status &amp; Reminder</th>
               <th className="px-5 py-3 text-right">Actions</th>
             </tr>
           </thead>
@@ -151,7 +167,8 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
             {sortedConsultations.map((item) => (
               <tr key={item.id} className="hover:bg-slate-50/60">
                 <td className="px-5 py-3.5 font-mono text-[13px] font-medium text-slate-800 tabular-nums whitespace-nowrap">
-                  {item.date} · {item.time}
+                  <div>{item.date} · {item.time}</div>
+                  <div className="text-[11.5px] font-sans text-slate-500">{item.durationMinutes} min</div>
                 </td>
                 <td className="px-4 py-3.5">
                   <div className="font-semibold text-[#081A38]">{item.clientName}</div>
@@ -161,8 +178,13 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
                 <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">
                   {item.bookedAutomatically ? 'Automated' : 'Manual founder'}
                 </td>
-                <td className="px-4 py-3.5 font-medium text-slate-800 capitalize whitespace-nowrap">
-                  {item.status.replace('_', ' ')}
+                <td className="px-4 py-3.5 whitespace-nowrap">
+                  <div className="font-medium text-slate-800 capitalize">
+                    {item.status.replace('_', ' ')}
+                  </div>
+                  <div className={`text-[11.5px] font-medium ${item.reminderSent ? 'text-[#15803D]' : 'text-amber-700'}`}>
+                    {item.reminderSent ? 'Reminder accepted' : 'Reminder pending'}
+                  </div>
                 </td>
                 <td className="px-5 py-3.5 text-right whitespace-nowrap space-x-2">
                   {item.status !== 'completed' && item.status !== 'cancelled' && (
@@ -250,23 +272,55 @@ export function ConsultationsView({ workspace, onBook, onUpdateStatus }: Consult
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-[14px]"
                 />
               </div>
-              <div>
-                <label htmlFor="bk-slot" className="block text-[13px] font-semibold text-slate-700">
-                  Time slot (WAT)
-                </label>
-                <select
-                  id="bk-slot"
-                  value={slotTime}
-                  onChange={(e) => setSlotTime(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-[14px] font-mono"
-                >
-                  {BUSINESS_SLOTS.map((slot) => (
-                    <option key={slot} value={slot}>
-                      {slot} {openSlots.includes(slot) ? '(Open)' : '(Occupied — will reject conflict)'}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="bk-slot" className="block text-[13px] font-semibold text-slate-700">
+                    Time slot (WAT)
+                  </label>
+                  <select
+                    id="bk-slot"
+                    value={slotTime}
+                    onChange={(e) => setSlotTime(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-[14px] font-mono"
+                  >
+                    {BUSINESS_SLOTS.map((slot) => (
+                      <option key={slot} value={slot}>
+                        {slot} {openSlots.includes(slot) ? '(Open)' : '(Occupied / overlap)'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="bk-duration" className="block text-[13px] font-semibold text-slate-700">
+                    Duration
+                  </label>
+                  <select
+                    id="bk-duration"
+                    value={durationMinutes}
+                    onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-[14px]"
+                  >
+                    <option value={30}>30 minutes</option>
+                    <option value={45}>45 minutes</option>
+                    <option value={60}>60 minutes</option>
+                    <option value={90}>90 minutes</option>
+                  </select>
+                </div>
               </div>
+              {!isExistingClient && (
+                <label className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-[12.5px] text-slate-700">
+                  <input
+                    type="checkbox"
+                    required
+                    checked={consentGiven}
+                    onChange={(e) => setConsentGiven(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 accent-[#0B63E5]"
+                  />
+                  <span>
+                    Confirm this new contact gave NDPA 2023 consent to record their details and send booking reminders.
+                  </span>
+                </label>
+              )}
               <label className="flex items-center gap-2 text-[13px] text-slate-700">
                 <input
                   type="checkbox"

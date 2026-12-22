@@ -22,6 +22,7 @@ import {
   findDuplicateEnquiry,
   getAvailableSlotsForDate,
   retrieveApprovedDocs,
+  verifyDraftClaimsAgainstCitations,
 } from '../src/lib/domain';
 import { classifyAndDraftWithGemini, generateTextEmbedding } from './gemini';
 
@@ -409,16 +410,47 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
         };
       }
 
-      const decision = decideRoutingAction({
+      const requiresCitation = state.category === 'service_info';
+      const claimCheck =
+        state.isOptOut || state.promptInjectionFlag
+          ? { grounded: true as const }
+          : verifyDraftClaimsAgainstCitations({
+              draftReply: state.draftReply,
+              category: state.category,
+              citations: state.citations,
+              requiresCitation,
+            });
+      const enforceClaimHold = !claimCheck.grounded;
+      const effectiveSensitive = state.sensitiveAction || enforceClaimHold;
+
+      let decision = decideRoutingAction({
         autonomyLevel: state.input.settings.autonomyLevel,
         category: state.category,
         confidence: state.confidence,
         citationsCount: state.citations.length,
-        sensitiveAction: state.sensitiveAction,
+        sensitiveAction: effectiveSensitive,
         promptInjectionFlag: state.promptInjectionFlag,
       });
 
+      if (enforceClaimHold && decision.status === 'auto_handled') {
+        decision = {
+          status: claimCheck.violation === 'no_approved_citation' ? 'escalated' : 'needs_review',
+          handledBy: 'pending',
+          reason: `Rule-based claim check failed (${claimCheck.violation ?? 'unverified_claim'}); held for founder confirmation.`,
+        };
+      }
+
+      const summarySuffix = enforceClaimHold
+        ? ` [Claim check flagged: ${claimCheck.violation}]`
+        : !state.isOptOut && !state.promptInjectionFlag
+          ? ' [Rule-based claim check passed]'
+          : '';
+
       return {
+        sensitiveAction: effectiveSensitive,
+        aiRecommendation: enforceClaimHold
+          ? `${state.aiRecommendation} [Claim check failed: ${claimCheck.violation}]`
+          : state.aiRecommendation,
         routingStatus: decision.status,
         handledBy: decision.handledBy,
         steps: [
@@ -426,12 +458,12 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
           {
             node: 'routeByAutonomyDial',
             type: 'human_gate',
-            summary: decision.reason,
+            summary: `${decision.reason}${summarySuffix}`,
             durationMs: Math.max(3, Date.now() - start),
             outcome:
               decision.status === 'escalated'
                 ? 'escalated'
-                : decision.status === 'needs_review'
+                : decision.status === 'needs_review' || enforceClaimHold
                   ? 'paused'
                   : 'ok',
           },

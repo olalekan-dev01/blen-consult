@@ -9,7 +9,9 @@ import {
   evaluateFollowUpRule,
   findDuplicateEnquiry,
   getAvailableSlotsForDate,
+  isPermittedBusinessSlot,
   isSlotAvailable,
+  isValidCalendarDate,
   resolveAllowedAccessLevels,
   retrieveApprovedDocs,
   verifyDraftClaimsAgainstCitations,
@@ -123,14 +125,27 @@ test('follow-up stop rules strictly enforce opt-out, reply, conversion, and 2-me
   assert.equal(eligible.nextStatus, 'sent');
 });
 
-test('calendar conflict check blocks double booking and ignores cancelled appointments', () => {
+test('calendar validation checks real dates, business hours, cancelled reuse, and duration interval overlaps', () => {
+  assert.equal(isValidCalendarDate('2026-02-30'), false);
+  assert.equal(isValidCalendarDate('2025-02-29'), false);
+  assert.equal(isValidCalendarDate('2028-02-29'), true);
+  assert.equal(isValidCalendarDate('2026-12-21'), true);
+
+  assert.equal(isPermittedBusinessSlot('09:00', 45, '09:00', '17:00'), true);
+  assert.equal(isPermittedBusinessSlot('08:00', 45, '09:00', '17:00'), false);
+  assert.equal(isPermittedBusinessSlot('16:00', 60, '09:00', '17:00'), true);
+  assert.equal(isPermittedBusinessSlot('16:30', 60, '09:00', '17:00'), false);
+
   const existing = [
-    { date: '2026-12-21', time: '10:00', status: 'confirmed' as const },
-    { date: '2026-12-21', time: '11:00', status: 'cancelled' as const },
+    { date: '2026-12-21', time: '09:00', durationMinutes: 180, status: 'confirmed' as const },
+    { date: '2026-12-21', time: '13:30', durationMinutes: 45, status: 'cancelled' as const },
   ];
-  assert.equal(isSlotAvailable('2026-12-21', '10:00', existing), false);
-  assert.equal(isSlotAvailable('2026-12-21', '11:00', existing), true);
-  assert.ok(getAvailableSlotsForDate('2026-12-21', existing).includes('11:00'));
+  // 09:00 for 180m (09:00-12:00) blocks 10:00 and 11:00 overlaps, while cancelled 13:30 stays open
+  assert.equal(isSlotAvailable('2026-12-21', '10:00', existing, 45), false);
+  assert.equal(isSlotAvailable('2026-12-21', '11:00', existing, 45), false);
+  assert.equal(isSlotAvailable('2026-12-21', '13:30', existing, 45), true);
+  assert.equal(isSlotAvailable('2026-02-30', '13:30', existing, 45), false);
+  assert.ok(getAvailableSlotsForDate('2026-12-21', existing).includes('13:30'));
   assert.ok(!getAvailableSlotsForDate('2026-12-21', existing).includes('10:00'));
 });
 

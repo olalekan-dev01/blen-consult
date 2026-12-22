@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { SESSION_TTL_MS } from './auth';
 import { runDatabaseMigrations } from './migrations';
+import { isSlotAvailable } from '../src/lib/domain';
 import type {
   AppSettings,
   AuditEvent,
@@ -13,10 +14,12 @@ import type {
   EnquiryRecord,
   EvaluationReport,
   FollowUpRecord,
+  InboundReplyRecord,
   KnowledgeAccessLevel,
   KnowledgeDoc,
   OutboundMessageRecord,
   UserRole,
+  WorkflowNodeStep,
   WorkflowRunRecord,
 } from '../src/types';
 
@@ -43,6 +46,8 @@ interface LocalNormalizedStore {
   auditEvents: AuditEvent[];
   evaluationRuns: EvaluationReport[];
   outboundMessages: OutboundMessageRecord[];
+  inboundReplies: InboundReplyRecord[];
+  rateLimits: Record<string, { count: number; windowStartMs: number }>;
   settings: AppSettings;
   baseline: BaselineMetrics;
 }
@@ -114,6 +119,8 @@ function buildEmptyLocalStore(): LocalNormalizedStore {
     auditEvents: [],
     evaluationRuns: [],
     outboundMessages: [],
+    inboundReplies: [],
+    rateLimits: {},
     settings: { ...DEFAULT_SETTINGS },
     baseline: { ...DEFAULT_BASELINE },
   };
@@ -150,6 +157,9 @@ function loadLocalStore(): void {
         auditEvents: Array.isArray(parsed.auditEvents) ? parsed.auditEvents : [],
         evaluationRuns: Array.isArray(parsed.evaluationRuns) ? parsed.evaluationRuns : [],
         outboundMessages: Array.isArray(parsed.outboundMessages) ? parsed.outboundMessages : [],
+        inboundReplies: Array.isArray(parsed.inboundReplies) ? parsed.inboundReplies : [],
+        rateLimits:
+          parsed.rateLimits && typeof parsed.rateLimits === 'object' ? parsed.rateLimits : {},
         settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
         baseline: { ...DEFAULT_BASELINE, ...(parsed.baseline ?? {}) },
       };
@@ -400,6 +410,12 @@ function mapBaselineRow(row: Record<string, unknown>): BaselineMetrics {
 
 function toVectorLiteral(vec: number[]): string {
   return `[${vec.map((n) => (Number.isFinite(n) ? n.toFixed(6) : '0')).join(',')}]`;
+}
+
+export function reloadLocalStoreFromDisk(): void {
+  if (databaseMode === 'local_fallback') {
+    loadLocalStore();
+  }
 }
 
 export async function initDatabase(): Promise<void> {
@@ -901,6 +917,34 @@ export async function insertWorkflowRun(run: WorkflowRunRecord): Promise<void> {
   persistLocalStore();
 }
 
+export async function updateWorkflowRunOutcome(
+  id: string,
+  outcome: WorkflowRunRecord['outcome'],
+  extraStep?: WorkflowNodeStep
+): Promise<void> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    if (extraStep) {
+      await pool.query(
+        `UPDATE workflow_runs
+         SET outcome = $2,
+             steps = COALESCE(steps, '[]'::jsonb) || $3::jsonb
+         WHERE id = $1`,
+        [id, outcome, JSON.stringify([extraStep])]
+      );
+    } else {
+      await pool.query('UPDATE workflow_runs SET outcome = $2 WHERE id = $1', [id, outcome]);
+    }
+    return;
+  }
+  const run = localStore.workflowRuns.find((r) => r.id === id);
+  if (!run) return;
+  run.outcome = outcome;
+  if (extraStep) {
+    run.steps = [...run.steps, extraStep];
+  }
+  persistLocalStore();
+}
+
 export async function insertConsultation(c: ConsultationRecord): Promise<void> {
   if (databaseMode === 'neon_postgres' && pool) {
     await pool.query(
@@ -926,15 +970,265 @@ export async function insertConsultation(c: ConsultationRecord): Promise<void> {
     );
     return;
   }
-  const conflict = localStore.consultations.some(
-    (x) => x.date === c.date && x.time === c.time && x.status !== 'cancelled'
-  );
-  if (conflict) {
-    const err = new Error('Slot already booked.') as Error & { code?: string };
+  if (!isSlotAvailable(c.date, c.time, localStore.consultations, c.durationMinutes)) {
+    const err = new Error('Slot overlaps an active consultation.') as Error & { code?: string };
     err.code = '23505';
     throw err;
   }
   localStore.consultations.push(c);
+  persistLocalStore();
+}
+
+export async function bookConsultationTransactional(input: {
+  clientId?: string;
+  clientName: string;
+  clientEmail: string;
+  title: string;
+  date: string;
+  time: string;
+  durationMinutes: number;
+  bookedAutomatically: boolean;
+  consentGiven?: boolean;
+  notes?: string;
+  businessDate: string;
+}): Promise<{ client: ClientRecord; consultation: ConsultationRecord }> {
+  const now = new Date().toISOString();
+  const normalizedEmail = input.clientEmail.trim().toLowerCase();
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      // Serialize concurrent bookings on the same date to enforce interval overlap checks safely
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('consultation:' || $1))", [
+        input.date,
+      ]);
+
+      const activeRes = await pgClient.query(
+        `SELECT date, time, duration_minutes, status
+         FROM consultations
+         WHERE date = $1 AND status <> 'cancelled'`,
+        [input.date]
+      );
+      const activeForDate = activeRes.rows.map((r) => ({
+        date: String(r.date),
+        time: String(r.time),
+        durationMinutes: Number(r.duration_minutes ?? 45),
+        status: r.status as ConsultationRecord['status'],
+      }));
+
+      if (!isSlotAvailable(input.date, input.time, activeForDate, input.durationMinutes)) {
+        const conflictErr = new Error(
+          `Slot ${input.date} at ${input.time} overlaps an existing consultation.`
+        ) as Error & { code?: string };
+        conflictErr.code = '23505';
+        throw conflictErr;
+      }
+
+      const clientRes = await pgClient.query(
+        `SELECT * FROM clients
+         WHERE ($1::text IS NOT NULL AND id = $1) OR LOWER(email) = $2
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+        [input.clientId ?? null, normalizedEmail]
+      );
+
+      let clientRecord: ClientRecord;
+      if (clientRes.rows.length > 0) {
+        clientRecord = mapClientRow(clientRes.rows[0]);
+        if (!clientRecord.optedOut) {
+          clientRecord.stage = 'consultation_booked';
+          clientRecord.updatedAt = now;
+          await pgClient.query(
+            `UPDATE clients SET stage = $2, updated_at = $3 WHERE id = $1`,
+            [clientRecord.id, clientRecord.stage, now]
+          );
+        }
+      } else {
+        if (!input.consentGiven) {
+          const consentErr = new Error(
+            'NDPA 2023 consent confirmation is required when booking a consultation for a new contact.'
+          ) as Error & { statusCode?: number };
+          consentErr.statusCode = 400;
+          throw consentErr;
+        }
+        clientRecord = {
+          id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          name: input.clientName.trim(),
+          email: normalizedEmail,
+          company: 'Consultation Booking',
+          stage: 'consultation_booked',
+          interest: input.title.trim(),
+          consentGiven: true,
+          consentTimestamp: now,
+          optedOut: false,
+          sourceChannel: 'manual_entry',
+          createdAt: now,
+          updatedAt: now,
+          notes: input.notes ?? '',
+        };
+        await pgClient.query(
+          `INSERT INTO clients (
+             id, name, email, company, phone, stage, interest,
+             consent_given, consent_timestamp, opted_out, opted_out_at,
+             source_channel, notes, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [
+            clientRecord.id,
+            clientRecord.name,
+            clientRecord.email,
+            clientRecord.company,
+            null,
+            clientRecord.stage,
+            clientRecord.interest,
+            true,
+            clientRecord.consentTimestamp,
+            false,
+            null,
+            clientRecord.sourceChannel,
+            clientRecord.notes,
+            now,
+            now,
+          ]
+        );
+      }
+
+      const consultation: ConsultationRecord = {
+        id: `con-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        clientId: clientRecord.id,
+        clientName: clientRecord.name,
+        clientEmail: clientRecord.email,
+        title: input.title.trim(),
+        date: input.date,
+        time: input.time,
+        durationMinutes: input.durationMinutes,
+        status: input.date === input.businessDate ? 'on_track' : 'confirmed',
+        bookedAutomatically: input.bookedAutomatically,
+        reminderSent: false,
+        notes: input.notes,
+        createdAt: now,
+      };
+
+      await pgClient.query(
+        `INSERT INTO consultations (
+           id, client_id, client_name, client_email, title, date, time,
+           duration_minutes, status, booked_automatically, reminder_sent, notes, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        [
+          consultation.id,
+          consultation.clientId,
+          consultation.clientName,
+          consultation.clientEmail,
+          consultation.title,
+          consultation.date,
+          consultation.time,
+          consultation.durationMinutes,
+          consultation.status,
+          consultation.bookedAutomatically,
+          false,
+          consultation.notes ?? null,
+          now,
+        ]
+      );
+
+      await pgClient.query(
+        `UPDATE follow_ups
+         SET status = 'stopped_converted',
+             stop_reason = 'Consultation booked. Automated follow-up stopped.'
+         WHERE client_id = $1 AND status IN ('due', 'scheduled')`,
+        [clientRecord.id]
+      );
+
+      await pgClient.query('COMMIT');
+      return { client: clientRecord, consultation };
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  // Local fallback atomic-in-memory mutation (persist only once on full success)
+  if (!isSlotAvailable(input.date, input.time, localStore.consultations, input.durationMinutes)) {
+    const err = new Error(
+      `Slot ${input.date} at ${input.time} overlaps an existing consultation.`
+    ) as Error & { code?: string };
+    err.code = '23505';
+    throw err;
+  }
+
+  let clientRecord = localStore.clients.find(
+    (c) =>
+      (input.clientId && c.id === input.clientId) ||
+      c.email.toLowerCase() === normalizedEmail
+  );
+
+  if (!clientRecord) {
+    if (!input.consentGiven) {
+      const consentErr = new Error(
+        'NDPA 2023 consent confirmation is required when booking a consultation for a new contact.'
+      ) as Error & { statusCode?: number };
+      consentErr.statusCode = 400;
+      throw consentErr;
+    }
+    clientRecord = {
+      id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: input.clientName.trim(),
+      email: normalizedEmail,
+      company: 'Consultation Booking',
+      stage: 'consultation_booked',
+      interest: input.title.trim(),
+      consentGiven: true,
+      consentTimestamp: now,
+      optedOut: false,
+      sourceChannel: 'manual_entry',
+      createdAt: now,
+      updatedAt: now,
+      notes: input.notes ?? '',
+    };
+    localStore.clients.unshift(clientRecord);
+  } else if (!clientRecord.optedOut) {
+    clientRecord.stage = 'consultation_booked';
+    clientRecord.updatedAt = now;
+  }
+
+  const consultation: ConsultationRecord = {
+    id: `con-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    clientId: clientRecord.id,
+    clientName: clientRecord.name,
+    clientEmail: clientRecord.email,
+    title: input.title.trim(),
+    date: input.date,
+    time: input.time,
+    durationMinutes: input.durationMinutes,
+    status: input.date === input.businessDate ? 'on_track' : 'confirmed',
+    bookedAutomatically: input.bookedAutomatically,
+    reminderSent: false,
+    notes: input.notes,
+    createdAt: now,
+  };
+  localStore.consultations.push(consultation);
+
+  for (const fu of localStore.followUps) {
+    if (fu.clientId === clientRecord.id && (fu.status === 'due' || fu.status === 'scheduled')) {
+      fu.status = 'stopped_converted';
+      fu.stopReason = 'Consultation booked. Automated follow-up stopped.';
+    }
+  }
+
+  persistLocalStore();
+  return { client: clientRecord, consultation };
+}
+
+export async function markConsultationReminderSent(id: string): Promise<void> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    await pool.query('UPDATE consultations SET reminder_sent = TRUE WHERE id = $1', [id]);
+    return;
+  }
+  const item = localStore.consultations.find((c) => c.id === id);
+  if (!item) return;
+  item.reminderSent = true;
   persistLocalStore();
 }
 
@@ -1310,6 +1604,8 @@ export async function purgePartnerData(actorName: string): Promise<void> {
     await pool.query('DELETE FROM clients');
     await pool.query('DELETE FROM audit_events');
     await pool.query('DELETE FROM outbound_messages');
+    await pool.query('DELETE FROM inbound_replies');
+    await pool.query('DELETE FROM rate_limits');
     await pool.query(
       `UPDATE baseline_metrics SET
          first_response_minutes = NULL,
@@ -1332,6 +1628,8 @@ export async function purgePartnerData(actorName: string): Promise<void> {
     localStore.knowledgeDocs = localStore.knowledgeDocs.filter((d) => d.accessLevel === 'public');
     localStore.auditEvents = [];
     localStore.outboundMessages = [];
+    localStore.inboundReplies = [];
+    localStore.rateLimits = {};
     localStore.baseline = { ...DEFAULT_BASELINE };
     persistLocalStore();
   }
@@ -1353,6 +1651,8 @@ export interface RetentionSweepResult {
   enquiriesDeleted: number;
   workflowRunsDeleted: number;
   auditEventsDeleted: number;
+  outboundMessagesDeleted: number;
+  inboundRepliesDeleted: number;
   clientsDeleted: number;
 }
 
@@ -1371,6 +1671,8 @@ export async function enforceDataRetention(
   let enquiriesDeleted = 0;
   let workflowRunsDeleted = 0;
   let auditEventsDeleted = 0;
+  let outboundMessagesDeleted = 0;
+  let inboundRepliesDeleted = 0;
   let clientsDeleted = 0;
 
   if (databaseMode === 'neon_postgres' && pool) {
@@ -1404,6 +1706,18 @@ export async function enforceDataRetention(
 
     const audRes = await pool.query('DELETE FROM audit_events WHERE created_at < $1::timestamptz', [cutoffIso]);
     auditEventsDeleted = audRes.rowCount ?? 0;
+
+    const outRes = await pool.query(
+      `DELETE FROM outbound_messages
+       WHERE created_at < $1::timestamptz AND status NOT IN ('pending', 'sending')`,
+      [cutoffIso]
+    );
+    outboundMessagesDeleted = outRes.rowCount ?? 0;
+
+    const inRes = await pool.query('DELETE FROM inbound_replies WHERE created_at < $1::timestamptz', [
+      cutoffIso,
+    ]);
+    inboundRepliesDeleted = inRes.rowCount ?? 0;
 
     const cliRes = await pool.query(
       `DELETE FROM clients
@@ -1452,6 +1766,16 @@ export async function enforceDataRetention(
     localStore.auditEvents = localStore.auditEvents.filter((a) => a.createdAt >= cutoffIso);
     auditEventsDeleted = prevAudit - localStore.auditEvents.length;
 
+    const prevOutbound = localStore.outboundMessages.length;
+    localStore.outboundMessages = localStore.outboundMessages.filter(
+      (m) => m.createdAt >= cutoffIso || m.status === 'pending' || m.status === 'sending'
+    );
+    outboundMessagesDeleted = prevOutbound - localStore.outboundMessages.length;
+
+    const prevInbound = localStore.inboundReplies.length;
+    localStore.inboundReplies = localStore.inboundReplies.filter((r) => r.createdAt >= cutoffIso);
+    inboundRepliesDeleted = prevInbound - localStore.inboundReplies.length;
+
     const referencedClients = new Set<string>([
       ...localStore.enquiries.map((e) => e.clientId),
       ...localStore.consultations.map((c) => c.clientId),
@@ -1473,6 +1797,8 @@ export async function enforceDataRetention(
         enquiriesDeleted +
         workflowRunsDeleted +
         auditEventsDeleted +
+        outboundMessagesDeleted +
+        inboundRepliesDeleted +
         clientsDeleted >
       0;
     if (anyRemoved) {
@@ -1481,7 +1807,13 @@ export async function enforceDataRetention(
   }
 
   const operationalDeleted =
-    followUpsDeleted + consultationsDeleted + enquiriesDeleted + workflowRunsDeleted + clientsDeleted;
+    followUpsDeleted +
+    consultationsDeleted +
+    enquiriesDeleted +
+    workflowRunsDeleted +
+    outboundMessagesDeleted +
+    inboundRepliesDeleted +
+    clientsDeleted;
 
   if (operationalDeleted > 0) {
     await addAuditEvent({
@@ -1489,7 +1821,7 @@ export async function enforceDataRetention(
       action: 'retention_enforced',
       entityType: 'data',
       entityId: 'retention',
-      summary: `NDPA retention sweep (${days}d window): removed ${enquiriesDeleted} enquiries, ${followUpsDeleted} follow-ups, ${consultationsDeleted} consultations, ${clientsDeleted} inactive contacts`,
+      summary: `NDPA retention sweep (${days}d window): removed ${enquiriesDeleted} enquiries, ${followUpsDeleted} follow-ups, ${consultationsDeleted} consultations, ${outboundMessagesDeleted} outbound logs, ${inboundRepliesDeleted} reply logs, ${clientsDeleted} inactive contacts`,
     });
   }
 
@@ -1501,19 +1833,168 @@ export async function enforceDataRetention(
     enquiriesDeleted,
     workflowRunsDeleted,
     auditEventsDeleted,
+    outboundMessagesDeleted,
+    inboundRepliesDeleted,
     clientsDeleted,
   };
 }
 
 // ============================================================================
-// Durable Outbound Email Outbox & Cross-Instance Scheduler Lock
+// Inbound Email Reply Detection Persistence
+// ============================================================================
+
+export async function recordInboundReply(input: {
+  fromEmail: string;
+  messageId: string;
+  subject?: string;
+  summary?: string;
+  receivedAt?: string;
+}): Promise<{
+  duplicate: boolean;
+  stoppedFollowUps: number;
+  reply: InboundReplyRecord;
+}> {
+  const email = input.fromEmail.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+  const receivedAt = input.receivedAt || nowIso;
+  const replyId = `inb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingMsg = await client.query('SELECT * FROM inbound_replies WHERE message_id = $1', [
+        input.messageId,
+      ]);
+      if (existingMsg.rows.length > 0) {
+        const r = existingMsg.rows[0];
+        await client.query('COMMIT');
+        return {
+          duplicate: true,
+          stoppedFollowUps: 0,
+          reply: {
+            id: String(r.id),
+            clientId: r.client_id ? String(r.client_id) : undefined,
+            clientEmail: String(r.client_email),
+            messageId: String(r.message_id),
+            subject: String(r.subject ?? ''),
+            summary: String(r.summary ?? ''),
+            receivedAt: toIso(r.received_at),
+            createdAt: toIso(r.created_at),
+          },
+        };
+      }
+
+      const cliRes = await client.query('SELECT id FROM clients WHERE LOWER(email) = $1 LIMIT 1', [
+        email,
+      ]);
+      const clientId = cliRes.rows.length > 0 ? String(cliRes.rows[0].id) : undefined;
+
+      await client.query(
+        `INSERT INTO inbound_replies (id, client_id, client_email, message_id, subject, summary, received_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [replyId, clientId ?? null, email, input.messageId, input.subject ?? '', input.summary ?? '', receivedAt, nowIso]
+      );
+
+      const fuRes = await client.query(
+        `UPDATE follow_ups
+         SET status = 'stopped_replied',
+             stop_reason = 'Prospect reply detected via inbound webhook.'
+         WHERE LOWER(client_email) = $1 AND status IN ('due', 'scheduled')`,
+        [email]
+      );
+      const stoppedFollowUps = fuRes.rowCount ?? 0;
+
+      await client.query('COMMIT');
+      return {
+        duplicate: false,
+        stoppedFollowUps,
+        reply: {
+          id: replyId,
+          clientId,
+          clientEmail: email,
+          messageId: input.messageId,
+          subject: input.subject ?? '',
+          summary: input.summary ?? '',
+          receivedAt,
+          createdAt: nowIso,
+        },
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const existing = localStore.inboundReplies.find((r) => r.messageId === input.messageId);
+  if (existing) {
+    return { duplicate: true, stoppedFollowUps: 0, reply: existing };
+  }
+
+  const matchingClient = localStore.clients.find((c) => c.email.toLowerCase() === email);
+  const reply: InboundReplyRecord = {
+    id: replyId,
+    clientId: matchingClient?.id,
+    clientEmail: email,
+    messageId: input.messageId,
+    subject: input.subject ?? '',
+    summary: input.summary ?? '',
+    receivedAt,
+    createdAt: nowIso,
+  };
+  localStore.inboundReplies.unshift(reply);
+
+  let stoppedFollowUps = 0;
+  for (const fu of localStore.followUps) {
+    if (fu.clientEmail.toLowerCase() === email && (fu.status === 'due' || fu.status === 'scheduled')) {
+      fu.status = 'stopped_replied';
+      fu.stopReason = 'Prospect reply detected via inbound webhook.';
+      stoppedFollowUps += 1;
+    }
+  }
+  persistLocalStore();
+
+  return { duplicate: false, stoppedFollowUps, reply };
+}
+
+export async function hasClientReplied(clientEmail: string, sinceIso?: string): Promise<boolean> {
+  const email = clientEmail.trim().toLowerCase();
+  if (databaseMode === 'neon_postgres' && pool) {
+    const res = sinceIso
+      ? await pool.query(
+          'SELECT 1 FROM inbound_replies WHERE LOWER(client_email) = $1 AND received_at >= $2::timestamptz LIMIT 1',
+          [email, sinceIso]
+        )
+      : await pool.query(
+          'SELECT 1 FROM inbound_replies WHERE LOWER(client_email) = $1 LIMIT 1',
+          [email]
+        );
+    return res.rows.length > 0;
+  }
+
+  return localStore.inboundReplies.some(
+    (r) =>
+      r.clientEmail.toLowerCase() === email &&
+      (!sinceIso || r.receivedAt >= sinceIso)
+  );
+}
+
+// ============================================================================
+// Atomic Outbound Email Outbox Lease, Distributed Rate Limiting & Scheduler Lock
 // ============================================================================
 
 function mapOutboundRow(row: Record<string, unknown>): OutboundMessageRecord {
   return {
     id: String(row.id),
     idempotencyKey: String(row.idempotency_key),
-    entityType: row.entity_type === 'followup' ? 'followup' : 'enquiry',
+    entityType:
+      row.entity_type === 'followup'
+        ? 'followup'
+        : row.entity_type === 'consultation_reminder'
+          ? 'consultation_reminder'
+          : 'enquiry',
     entityId: String(row.entity_id),
     recipientEmail: String(row.recipient_email),
     subject: String(row.subject),
@@ -1523,86 +2004,137 @@ function mapOutboundRow(row: Record<string, unknown>): OutboundMessageRecord {
     providerId: row.provider_id ? String(row.provider_id) : undefined,
     error: row.error ? String(row.error) : undefined,
     attempts: Number(row.attempts ?? 0),
+    leaseExpiresAt: row.lease_expires_at ? toIso(row.lease_expires_at) : undefined,
+    claimedBy: row.claimed_by ? String(row.claimed_by) : undefined,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
     acceptedAt: row.accepted_at ? toIso(row.accepted_at) : undefined,
   };
 }
 
-export async function preparePendingOutbound(input: {
+export type OutboundClaimResult =
+  | { outcome: 'claimed'; record: OutboundMessageRecord }
+  | { outcome: 'already_accepted'; record: OutboundMessageRecord }
+  | { outcome: 'in_flight'; record: OutboundMessageRecord }
+  | { outcome: 'uncertain'; record: OutboundMessageRecord };
+
+const OUTBOX_LEASE_MS = 30_000;
+
+export async function claimOutboundDispatch(input: {
   idempotencyKey: string;
-  entityType: 'enquiry' | 'followup';
+  entityType: 'enquiry' | 'followup' | 'consultation_reminder';
   entityId: string;
   recipientEmail: string;
   subject: string;
   bodyText: string;
   senderName: string;
-}): Promise<OutboundMessageRecord> {
-  const nowIso = new Date().toISOString();
+  claimedBy?: string;
+}): Promise<OutboundClaimResult> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const leaseUntilIso = new Date(nowMs + OUTBOX_LEASE_MS).toISOString();
+  const workerTag = input.claimedBy || `pid-${process.pid}`;
+
   if (databaseMode === 'neon_postgres' && pool) {
-    const existingRes = await pool.query(
-      'SELECT * FROM outbound_messages WHERE idempotency_key = $1',
-      [input.idempotencyKey]
-    );
-    if (existingRes.rows.length > 0) {
-      const existing = mapOutboundRow(existingRes.rows[0]);
-      if (existing.status === 'accepted_by_provider') {
-        return existing;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const newId = `out-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      await client.query(
+        `INSERT INTO outbound_messages (
+           id, idempotency_key, entity_type, entity_id, recipient_email,
+           subject, body_text, sender_name, status, attempts, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',0,$9,$9)
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [
+          newId,
+          input.idempotencyKey,
+          input.entityType,
+          input.entityId,
+          input.recipientEmail.toLowerCase(),
+          input.subject,
+          input.bodyText,
+          input.senderName,
+          nowIso,
+        ]
+      );
+
+      const lockedRes = await client.query(
+        'SELECT * FROM outbound_messages WHERE idempotency_key = $1 FOR UPDATE',
+        [input.idempotencyKey]
+      );
+      const current = mapOutboundRow(lockedRes.rows[0]);
+
+      if (current.status === 'accepted_by_provider') {
+        await client.query('COMMIT');
+        return { outcome: 'already_accepted', record: current };
       }
-      const updated = await pool.query(
+
+      if (current.status === 'uncertain') {
+        await client.query('COMMIT');
+        return { outcome: 'uncertain', record: current };
+      }
+
+      if (
+        current.status === 'sending' &&
+        current.leaseExpiresAt &&
+        new Date(current.leaseExpiresAt).getTime() > nowMs
+      ) {
+        await client.query('COMMIT');
+        return { outcome: 'in_flight', record: current };
+      }
+
+      const claimedRes = await client.query(
         `UPDATE outbound_messages
-         SET status = 'pending',
+         SET status = 'sending',
+             lease_expires_at = $2::timestamptz,
+             claimed_by = $3,
              attempts = attempts + 1,
-             subject = $2,
-             body_text = $3,
-             sender_name = $4,
+             subject = $4,
+             body_text = $5,
+             sender_name = $6,
              error = NULL,
-             updated_at = $5
+             updated_at = $7::timestamptz
          WHERE idempotency_key = $1
          RETURNING *`,
-        [input.idempotencyKey, input.subject, input.bodyText, input.senderName, nowIso]
+        [
+          input.idempotencyKey,
+          leaseUntilIso,
+          workerTag,
+          input.subject,
+          input.bodyText,
+          input.senderName,
+          nowIso,
+        ]
       );
-      return mapOutboundRow(updated.rows[0]);
+      await client.query('COMMIT');
+      return { outcome: 'claimed', record: mapOutboundRow(claimedRes.rows[0]) };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    const id = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const inserted = await pool.query(
-      `INSERT INTO outbound_messages (
-         id, idempotency_key, entity_type, entity_id, recipient_email,
-         subject, body_text, sender_name, status, attempts, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',1,$9,$9)
-       ON CONFLICT (idempotency_key) DO UPDATE SET
-         status = CASE
-           WHEN outbound_messages.status = 'accepted_by_provider' THEN 'accepted_by_provider'
-           ELSE 'pending'
-         END,
-         attempts = CASE
-           WHEN outbound_messages.status = 'accepted_by_provider' THEN outbound_messages.attempts
-           ELSE outbound_messages.attempts + 1
-         END,
-         updated_at = EXCLUDED.updated_at
-       RETURNING *`,
-      [
-        id,
-        input.idempotencyKey,
-        input.entityType,
-        input.entityId,
-        input.recipientEmail.toLowerCase(),
-        input.subject,
-        input.bodyText,
-        input.senderName,
-        nowIso,
-      ]
-    );
-    return mapOutboundRow(inserted.rows[0]);
   }
 
-  const existing = localStore.outboundMessages.find(
-    (m) => m.idempotencyKey === input.idempotencyKey
-  );
+  let existing = localStore.outboundMessages.find((m) => m.idempotencyKey === input.idempotencyKey);
   if (existing) {
-    if (existing.status === 'accepted_by_provider') return existing;
-    existing.status = 'pending';
+    if (existing.status === 'accepted_by_provider') {
+      return { outcome: 'already_accepted', record: existing };
+    }
+    if (existing.status === 'uncertain') {
+      return { outcome: 'uncertain', record: existing };
+    }
+    if (
+      existing.status === 'sending' &&
+      existing.leaseExpiresAt &&
+      new Date(existing.leaseExpiresAt).getTime() > nowMs
+    ) {
+      return { outcome: 'in_flight', record: existing };
+    }
+    existing.status = 'sending';
+    existing.leaseExpiresAt = leaseUntilIso;
+    existing.claimedBy = workerTag;
     existing.attempts += 1;
     existing.subject = input.subject;
     existing.bodyText = input.bodyText;
@@ -1610,11 +2142,11 @@ export async function preparePendingOutbound(input: {
     existing.error = undefined;
     existing.updatedAt = nowIso;
     persistLocalStore();
-    return existing;
+    return { outcome: 'claimed', record: existing };
   }
 
-  const created: OutboundMessageRecord = {
-    id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  existing = {
+    id: `out-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
     idempotencyKey: input.idempotencyKey,
     entityType: input.entityType,
     entityId: input.entityId,
@@ -1622,21 +2154,23 @@ export async function preparePendingOutbound(input: {
     subject: input.subject,
     bodyText: input.bodyText,
     senderName: input.senderName,
-    status: 'pending',
+    status: 'sending',
+    leaseExpiresAt: leaseUntilIso,
+    claimedBy: workerTag,
     attempts: 1,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
-  localStore.outboundMessages.unshift(created);
+  localStore.outboundMessages.unshift(existing);
   persistLocalStore();
-  return created;
+  return { outcome: 'claimed', record: existing };
 }
 
 export async function finalizeOutboundResult(
   idempotencyKey: string,
   outcome:
     | { status: 'accepted_by_provider'; providerId: string; acceptedAt: string }
-    | { status: 'not_configured' | 'failed'; error: string }
+    | { status: 'not_configured' | 'failed' | 'uncertain'; error: string }
 ): Promise<void> {
   const nowIso = new Date().toISOString();
   if (databaseMode === 'neon_postgres' && pool) {
@@ -1646,6 +2180,7 @@ export async function finalizeOutboundResult(
          SET status = 'accepted_by_provider',
              provider_id = $2,
              error = NULL,
+             lease_expires_at = NULL,
              accepted_at = $3,
              updated_at = $4
          WHERE idempotency_key = $1`,
@@ -1656,6 +2191,7 @@ export async function finalizeOutboundResult(
         `UPDATE outbound_messages
          SET status = $2,
              error = $3,
+             lease_expires_at = NULL,
              updated_at = $4
          WHERE idempotency_key = $1`,
         [idempotencyKey, outcome.status, outcome.error, nowIso]
@@ -1667,6 +2203,7 @@ export async function finalizeOutboundResult(
   const record = localStore.outboundMessages.find((m) => m.idempotencyKey === idempotencyKey);
   if (!record) return;
   record.status = outcome.status;
+  record.leaseExpiresAt = undefined;
   record.updatedAt = nowIso;
   if (outcome.status === 'accepted_by_provider') {
     record.providerId = outcome.providerId;
@@ -1676,6 +2213,45 @@ export async function finalizeOutboundResult(
     record.error = outcome.error;
   }
   persistLocalStore();
+}
+
+export async function checkAndConsumeRateLimit(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<boolean> {
+  const nowMs = Date.now();
+  const windowSeconds = Math.max(1, Math.floor(windowMs / 1000));
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const res = await pool.query<{ count: number }>(
+      `INSERT INTO rate_limits (bucket_key, count, window_start)
+       VALUES ($1, 1, NOW())
+       ON CONFLICT (bucket_key) DO UPDATE SET
+         count = CASE
+           WHEN rate_limits.window_start < NOW() - ($2 * INTERVAL '1 second') THEN 1
+           ELSE rate_limits.count + 1
+         END,
+         window_start = CASE
+           WHEN rate_limits.window_start < NOW() - ($2 * INTERVAL '1 second') THEN NOW()
+           ELSE rate_limits.window_start
+         END
+       RETURNING count`,
+      [bucketKey, windowSeconds]
+    );
+    return Number(res.rows[0]?.count ?? 1) > maxRequests;
+  }
+
+  const entry = localStore.rateLimits[bucketKey];
+  if (!entry || nowMs - entry.windowStartMs >= windowMs) {
+    localStore.rateLimits[bucketKey] = { count: 1, windowStartMs: nowMs };
+    return false;
+  }
+  if (entry.count >= maxRequests) {
+    return true;
+  }
+  entry.count += 1;
+  return false;
 }
 
 const SCHEDULER_ADVISORY_LOCK_ID = 842910442;

@@ -1,7 +1,9 @@
 import {
   addAuditEvent,
   enforceDataRetention,
+  hasClientReplied,
   loadWorkspaceData,
+  markConsultationReminderSent,
   tryRunWithSchedulerLock,
   updateFollowUp,
 } from './db';
@@ -13,6 +15,7 @@ export interface SchedulerTickResult {
   processed: number;
   sent: number;
   scheduledAttempt2: number;
+  remindersSent: number;
   queued: number;
   failed: number;
   stopped: number;
@@ -66,10 +69,10 @@ export function getSchedulerStatus(): SchedulerStatus {
 }
 
 /**
- * Shared deterministic follow-up tick executed by both the background interval
- * worker and manual POST /api/followups/tick requests. Guarded by both an
- * in-process lock and a PostgreSQL advisory lock so multi-instance deployments
- * never double-send follow-up messages.
+ * Shared deterministic follow-up & consultation reminder tick executed by both the
+ * background interval worker and manual POST /api/followups/tick requests. Guarded
+ * by both an in-process lock and a PostgreSQL advisory lock so multi-instance
+ * deployments never double-send follow-up or reminder emails.
  */
 export async function runFollowUpSchedulerTick(
   actorLabel: string,
@@ -81,6 +84,7 @@ export async function runFollowUpSchedulerTick(
       processed: 0,
       sent: 0,
       scheduledAttempt2: 0,
+      remindersSent: 0,
       queued: 0,
       failed: 0,
       stopped: 0,
@@ -92,12 +96,14 @@ export async function runFollowUpSchedulerTick(
     const lockOutcome = await tryRunWithSchedulerLock(async (): Promise<SchedulerTickResult> => {
       const data = await loadWorkspaceData();
       const today = new Date().toISOString().slice(0, 10);
+      const tomorrow = addDaysToIsoDate(today, 1);
       const retryDays = resolveFollowUpRetryDays();
       let promoted = 0;
       let processed = 0;
       let stopped = 0;
       let sent = 0;
       let scheduledAttempt2 = 0;
+      let remindersSent = 0;
       let queued = 0;
       let failed = 0;
 
@@ -113,10 +119,11 @@ export async function runFollowUpSchedulerTick(
         processed += 1;
 
         const client = data.clients.find((c) => c.id === fu.clientId);
+        const repliedSinceCreated = await hasClientReplied(fu.clientEmail, fu.createdAt);
         const rule = evaluateFollowUpRule({
           followUp: fu,
           clientOptedOut: Boolean(client?.optedOut),
-          clientReplied: false,
+          clientReplied: repliedSinceCreated,
           clientBooked:
             client?.stage === 'consultation_booked' || client?.stage === 'active_client',
         });
@@ -162,21 +169,49 @@ export async function runFollowUpSchedulerTick(
         await updateFollowUp(fu);
       }
 
+      // Send real pre-session reminders for active consultations on today or tomorrow (WAT)
+      for (const con of data.consultations) {
+        if (
+          con.reminderSent ||
+          con.status === 'cancelled' ||
+          con.status === 'completed' ||
+          (con.date !== today && con.date !== tomorrow)
+        ) {
+          continue;
+        }
+        const client = data.clients.find((c) => c.id === con.clientId);
+        if (client?.optedOut) continue;
+
+        const reminderResult = await dispatchEmailWithOutbox({
+          idempotencyKey: `con:${con.id}:reminder:${con.date}:${con.time}`,
+          entityType: 'consultation_reminder',
+          entityId: con.id,
+          to: con.clientEmail,
+          subject: `Reminder: ${con.title} on ${con.date} at ${con.time} WAT`,
+          text: `Hello ${con.clientName}, this is a reminder of your scheduled BLEN Consult session "${con.title}" on ${con.date} at ${con.time} WAT (${con.durationMinutes} minutes). Please reply if you need to reschedule at least 4 hours ahead.`,
+          senderName: data.settings.emailSenderName,
+        });
+        if (reminderResult.ok) {
+          await markConsultationReminderSent(con.id);
+          remindersSent += 1;
+        }
+      }
+
       lastTickAt = new Date().toISOString();
 
       await enforceDataRetention(data.settings.dataRetentionDays, actorLabel);
 
-      if (options.auditWhenEmpty || promoted > 0 || processed > 0) {
+      if (options.auditWhenEmpty || promoted > 0 || processed > 0 || remindersSent > 0) {
         await addAuditEvent({
           actor: actorLabel,
           action: 'scheduler_tick',
           entityType: 'followup',
           entityId: 'batch',
-          summary: `Scheduler promoted ${promoted} scheduled → due, processed ${processed}: ${sent} accepted by provider (${scheduledAttempt2} queued for Attempt 2), ${queued} awaiting email setup, ${failed} failed, ${stopped} stopped`,
+          summary: `Scheduler promoted ${promoted} scheduled → due, processed ${processed}: ${sent} follow-ups accepted (${scheduledAttempt2} queued Attempt 2), ${remindersSent} consultation reminder(s) sent, ${queued} awaiting email setup, ${failed} failed, ${stopped} stopped`,
         });
       }
 
-      return { promoted, processed, sent, scheduledAttempt2, queued, failed, stopped };
+      return { promoted, processed, sent, scheduledAttempt2, remindersSent, queued, failed, stopped };
     });
 
     if (!lockOutcome.acquired) {
@@ -185,6 +220,7 @@ export async function runFollowUpSchedulerTick(
         processed: 0,
         sent: 0,
         scheduledAttempt2: 0,
+        remindersSent: 0,
         queued: 0,
         failed: 0,
         stopped: 0,

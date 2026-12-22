@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -14,6 +14,8 @@ import {
 } from './server/auth';
 import {
   addAuditEvent,
+  bookConsultationTransactional,
+  checkAndConsumeRateLimit,
   countUsers,
   createInitialFounder,
   createSession,
@@ -25,7 +27,6 @@ import {
   getDatabaseStatus,
   getUserBySessionHash,
   initDatabase,
-  insertConsultation,
   insertEnquiry,
   insertEvaluationRun,
   insertFollowUp,
@@ -33,12 +34,15 @@ import {
   listUsers,
   loadWorkspaceData,
   purgePartnerData,
+  recordInboundReply,
   saveBaseline,
   saveSettings,
   stopOpenFollowUpsForClient,
+  tryRunWithSchedulerLock,
   updateConsultationStatus,
   updateEnquiry,
   updateFollowUp,
+  updateWorkflowRunOutcome,
   upsertClient,
   upsertKnowledgeDoc,
   vectorSearchApprovedDocs,
@@ -63,9 +67,11 @@ import {
   computeDashboardMetrics,
   evaluateFollowUpRule,
   getAvailableSlotsForDate,
-  isSlotAvailable,
+  isPermittedBusinessSlot,
+  isValidCalendarDate,
   resolveAllowedAccessLevels,
   retrieveApprovedDocs,
+  verifyDraftClaimsAgainstCitations,
 } from './src/lib/domain';
 import type {
   AssistantReply,
@@ -132,6 +138,7 @@ const consultationCreateSchema = z.object({
   time: z.string().regex(/^\d{2}:\d{2}$/),
   durationMinutes: z.number().int().min(15).max(180).default(45),
   bookedAutomatically: z.boolean().default(false),
+  consentGiven: z.boolean().optional(),
   notes: z.string().trim().max(500).optional(),
 });
 
@@ -171,11 +178,116 @@ const assistantQuerySchema = z.object({
   question: z.string().trim().min(2).max(1000),
 });
 
+const SESSION_COOKIE_NAME = 'blen_session';
+
+function parseCookieValue(req: Request, name: string): string | null {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie) return null;
+  for (const part of rawCookie.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return part.slice(eqIdx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isRequestHttps(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || xfProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  const isHttps = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=604800',
+    isHttps ? 'Secure' : '',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    isHttps ? 'Partitioned' : '',
+  ].filter(Boolean);
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const isHttps = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    isHttps ? 'Secure' : '',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    isHttps ? 'Partitioned' : '',
+  ].filter(Boolean);
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function resolveRequestSessionToken(req: Request): {
+  token: string | null;
+  source: 'bearer' | 'cookie' | null;
+} {
+  const bearer = extractBearerToken(req.headers.authorization);
+  if (bearer) return { token: bearer, source: 'bearer' };
+  const cookie = parseCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookie) return { token: cookie, source: 'cookie' };
+  return { token: null, source: null };
+}
+
+function passesCookieCsrfCheck(req: Request): boolean {
+  const xRequested = String(req.headers['x-requested-with'] || '').trim().toLowerCase();
+  const origin = String(req.headers.origin || '').trim();
+  const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (requestHost && originHost === requestHost) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  return xRequested === 'xmlhttprequest';
+}
+
+function timingSafeCompareStrings(a: string, b: string): boolean {
+  const digestA = createHash('sha256').update(a).digest();
+  const digestB = createHash('sha256').update(b).digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
 async function requireAuth(req: Request, res: Response, next: NextFunction) {
   try {
-    const token = extractBearerToken(req.headers.authorization);
+    const { token, source } = resolveRequestSessionToken(req);
     if (!token) {
       return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (
+      source === 'cookie' &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase()) &&
+      !passesCookieCsrfCheck(req)
+    ) {
+      return res.status(403).json({
+        error: 'Cross-site request blocked: valid Origin or X-Requested-With header required.',
+      });
     }
     const tokenHash = hashSessionToken(token);
     const user = await getUserBySessionHash(tokenHash);
@@ -206,12 +318,12 @@ function requireRole(role: UserRole) {
 async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePayload> {
   const data = await loadWorkspaceData();
   const dbStatus = getDatabaseStatus();
-  const visibleDocs =
-    currentUser.role === 'founder'
-      ? data.knowledgeDocs
-      : data.knowledgeDocs.filter((d) => d.accessLevel !== 'founder_only');
+  const isFounder = currentUser.role === 'founder';
+  const visibleDocs = isFounder
+    ? data.knowledgeDocs
+    : data.knowledgeDocs.filter((d) => d.accessLevel !== 'founder_only');
   const approvedDocsCount = data.knowledgeDocs.filter((d) => d.approvalStatus === 'approved').length;
-  const users = currentUser.role === 'founder' ? await listUsers() : [currentUser];
+  const users = isFounder ? await listUsers() : [currentUser];
 
   const metrics = computeDashboardMetrics({
     clients: data.clients,
@@ -221,8 +333,21 @@ async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePa
     workflowRuns: data.workflowRuns,
     businessDate: data.settings.businessDate,
     latestKbAccuracyPct: data.latestEvaluation?.groundedAnswerRate ?? null,
-    founderAdminBaselineHours: data.baseline.founderAdminHoursPerWeek,
+    founderAdminBaselineHours: isFounder ? data.baseline.founderAdminHoursPerWeek : null,
   });
+
+  const redactedBaseline = isFounder
+    ? data.baseline
+    : {
+        firstResponseMinutes: null,
+        pctRepliesUnder5Min: null,
+        pctBookingsWithoutManualSteps: null,
+        founderAdminHoursPerWeek: null,
+        kbAnswerAccuracyPct: null,
+        validatedWithFounder: false,
+        updatedAt: data.baseline.updatedAt,
+        notes: 'Restricted to Founder / Admin role.',
+      };
 
   return {
     currentUser,
@@ -233,11 +358,11 @@ async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePa
     followUps: data.followUps,
     knowledgeDocs: visibleDocs.map(({ embedding: _emb, ...rest }) => rest),
     workflowRuns: data.workflowRuns,
-    auditEvents: data.auditEvents,
-    evalScenarios: EVALUATION_SCENARIOS,
-    latestEvaluation: data.latestEvaluation,
-    latestLiveEvaluation: data.latestLiveEvaluation,
-    baseline: data.baseline,
+    auditEvents: isFounder ? data.auditEvents : [],
+    evalScenarios: isFounder ? EVALUATION_SCENARIOS : [],
+    latestEvaluation: isFounder ? data.latestEvaluation : null,
+    latestLiveEvaluation: isFounder ? data.latestLiveEvaluation : null,
+    baseline: redactedBaseline,
     settings: data.settings,
     health: {
       databaseMode: dbStatus.databaseMode,
@@ -286,6 +411,7 @@ async function handleEnquirySubmission(
   if (eligibleAutoReply) {
     result.enquiry.status = 'approved_queued';
     result.enquiry.finalReply = result.enquiry.draftReply;
+    result.workflowRun.outcome = 'approved_queued';
   }
 
   await upsertClient(result.client);
@@ -331,14 +457,28 @@ async function handleEnquirySubmission(
       result.enquiry.resolvedAt = emailResult.sentAt;
       result.enquiry.deliveryProviderId = emailResult.providerId;
       result.enquiry.deliveryError = undefined;
+      result.workflowRun.outcome = 'auto_handled';
     } else if (emailResult.status === 'not_configured') {
       result.enquiry.status = 'approved_queued';
       result.enquiry.deliveryError = emailResult.error;
+      result.workflowRun.outcome = 'approved_queued';
     } else {
       result.enquiry.status = 'delivery_failed';
       result.enquiry.deliveryError = emailResult.error;
+      result.workflowRun.outcome = 'delivery_failed';
     }
     await updateEnquiry(result.enquiry);
+    await updateWorkflowRunOutcome(result.workflowRun.id, result.workflowRun.outcome, {
+      node: 'outboundDispatch',
+      type: 'deterministic',
+      summary: emailResult.ok
+        ? `Auto-reply accepted by provider (${emailResult.providerId ?? 'ok'})`
+        : emailResult.status === 'not_configured'
+          ? 'Auto-reply approved & queued (outbound email provider not configured)'
+          : `Auto-reply dispatch failed: ${emailResult.error}`,
+      durationMs: 4,
+      outcome: emailResult.ok ? 'ok' : 'flagged',
+    });
   }
 
   await addAuditEvent({
@@ -356,6 +496,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
   await initDatabase();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   // Baseline security headers (avoid X-Frame-Options because preview runs in an iframe)
@@ -380,18 +521,21 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     });
   });
 
-  // Auth status check (checks whether first-run Founder Setup is needed or bearer token is valid)
+  // Auth status check (checks setup state and restores either Bearer or HttpOnly cookie session)
   app.get('/api/auth/status', async (req, res) => {
     try {
       const userCount = await countUsers();
       let user: AuthUser | null = null;
-      const token = extractBearerToken(req.headers.authorization);
+      const { token } = resolveRequestSessionToken(req);
       if (token) {
         user = await getUserBySessionHash(hashSessionToken(token));
       }
+      const setupRequiresToken =
+        process.env.NODE_ENV === 'production' || Boolean(process.env.SETUP_TOKEN?.trim());
       res.json({
         needsSetup: userCount === 0,
         user,
+        setupRequiresToken,
       });
     } catch (err) {
       console.error('Auth status error:', (err as Error)?.message);
@@ -399,41 +543,26 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     }
   });
 
-  // Lightweight per-IP sliding-window rate limiter helper with periodic cleanup
-  const rateLimitBuckets = new Map<string, number[]>();
-  function isRateLimited(bucket: string, ip: string, maxRequests: number, windowMs: number): boolean {
-    const key = `${bucket}:${ip}`;
-    const now = Date.now();
-    if (rateLimitBuckets.size > 500) {
-      for (const [k, stamps] of rateLimitBuckets.entries()) {
-        const alive = stamps.filter((ts) => now - ts < 15 * 60 * 1000);
-        if (alive.length === 0) rateLimitBuckets.delete(k);
-        else rateLimitBuckets.set(k, alive);
-      }
-    }
-    const recent = (rateLimitBuckets.get(key) ?? []).filter((ts) => now - ts < windowMs);
-    if (recent.length >= maxRequests) {
-      rateLimitBuckets.set(key, recent);
-      return true;
-    }
-    recent.push(now);
-    rateLimitBuckets.set(key, recent);
-    return false;
-  }
-
-  // First-run Founder claim/setup (atomically locked once 1+ user exists)
+  // First-run Founder claim/setup (atomically locked once 1+ user exists; fails closed in production without SETUP_TOKEN)
   app.post('/api/auth/setup', async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    if (isRateLimited('auth_setup', clientIp, 5, 15 * 60 * 1000)) {
+    if (await checkAndConsumeRateLimit(`auth_setup:${clientIp}`, 5, 15 * 60 * 1000)) {
       return res.status(429).json({
         error: 'Too many setup attempts. Please wait a few minutes and try again.',
       });
     }
 
-    const requiredSetupToken = process.env.SETUP_TOKEN?.trim();
+    const isProduction = process.env.NODE_ENV === 'production';
+    const requiredSetupToken = process.env.SETUP_TOKEN?.trim() || '';
+    if (isProduction && !requiredSetupToken) {
+      return res.status(403).json({
+        error:
+          'First-run Founder setup requires SETUP_TOKEN to be configured when NODE_ENV=production.',
+      });
+    }
     if (requiredSetupToken) {
       const provided = String(req.headers['x-setup-token'] || '');
-      if (provided !== requiredSetupToken) {
+      if (!provided || !timingSafeCompareStrings(provided, requiredSetupToken)) {
         return res.status(403).json({
           error: 'Valid setup bootstrap token required.',
         });
@@ -461,6 +590,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
 
       const session = generateSessionToken();
       await createSession(session.tokenHash, user.id, session.expiresAt);
+      setSessionCookie(req, res, session.rawToken);
 
       await addAuditEvent({
         actor: user.fullName,
@@ -483,7 +613,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
   // Password sign-in
   app.post('/api/auth/login', async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    if (isRateLimited('auth_login', clientIp, 10, 15 * 60 * 1000)) {
+    if (await checkAndConsumeRateLimit(`auth_login:${clientIp}`, 10, 15 * 60 * 1000)) {
       return res.status(429).json({
         error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
       });
@@ -502,6 +632,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
 
       const session = generateSessionToken();
       await createSession(session.tokenHash, userRecord.id, session.expiresAt);
+      setSessionCookie(req, res, session.rawToken);
 
       const user: AuthUser = {
         id: userRecord.id,
@@ -540,25 +671,14 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     }
   });
 
-  // Lightweight per-IP sliding window limit for unauthenticated enquiry submissions
-  const publicEnquiryHits = new Map<string, number[]>();
-  const PUBLIC_ENQUIRY_WINDOW_MS = 15 * 60 * 1000;
-  const PUBLIC_ENQUIRY_MAX = 20;
-
-  // Public web-form enquiry intake (NDPA consent required, executes LangGraph workflow)
+  // Public web-form enquiry intake (DB-backed rate limit, NDPA consent required, executes LangGraph workflow)
   app.post('/api/public/enquiries', async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-    const recent = (publicEnquiryHits.get(clientIp) ?? []).filter(
-      (ts) => now - ts < PUBLIC_ENQUIRY_WINDOW_MS
-    );
-    if (recent.length >= PUBLIC_ENQUIRY_MAX) {
+    if (await checkAndConsumeRateLimit(`public_enq:${clientIp}`, 20, 15 * 60 * 1000)) {
       return res.status(429).json({
         error: 'Too many submissions from this connection. Please wait a few minutes and try again.',
       });
     }
-    recent.push(now);
-    publicEnquiryHits.set(clientIp, recent);
 
     const parsed = enquirySchema.safeParse({ ...req.body, channel: 'website_form' });
     if (!parsed.success) {
@@ -579,14 +699,73 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     }
   });
 
+  // Authenticated inbound email reply webhook (stops follow-up Attempt 2 automatically)
+  app.post('/api/webhooks/inbound-email', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (await checkAndConsumeRateLimit(`inbound_webhook:${clientIp}`, 60, 60 * 1000)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+
+    const configuredSecret = process.env.INBOUND_WEBHOOK_SECRET?.trim() || '';
+    if (!configuredSecret) {
+      return res.status(503).json({
+        error: 'Inbound email webhook secret is not configured on this server.',
+      });
+    }
+
+    const providedSecret = String(req.headers['x-webhook-secret'] || '');
+    if (!providedSecret || !timingSafeCompareStrings(providedSecret, configuredSecret)) {
+      return res.status(401).json({ error: 'Invalid webhook signature or secret.' });
+    }
+
+    const webhookSchema = z.object({
+      fromEmail: z.string().trim().email().max(160),
+      messageId: z.string().trim().min(1).max(200),
+      subject: z.string().trim().max(200).default('(No subject)'),
+      summary: z.string().trim().max(1000).default('Inbound email reply received'),
+      receivedAt: z.string().datetime().optional(),
+    });
+    const parsed = webhookSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid inbound payload.' });
+    }
+
+    try {
+      const recorded = await recordInboundReply({
+        fromEmail: parsed.data.fromEmail,
+        messageId: parsed.data.messageId,
+        subject: parsed.data.subject,
+        summary: parsed.data.summary,
+        receivedAt: parsed.data.receivedAt,
+      });
+
+      await addAuditEvent({
+        actor: 'Inbound Email Webhook',
+        action: 'inbound_reply_recorded',
+        entityType: recorded.reply.clientId ? 'client' : 'followup',
+        entityId: recorded.reply.clientId ?? recorded.reply.id,
+        summary: `Inbound reply logged from ${recorded.reply.clientEmail}; stopped ${recorded.stoppedFollowUps} active follow-up(s)`,
+      });
+
+      return res.status(200).json({
+        ok: true,
+        reply: recorded.reply,
+        stoppedFollowUps: recorded.stoppedFollowUps,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error)?.message ?? 'Unable to record inbound reply.' });
+    }
+  });
+
   // ==========================================================================
-  // Protected Routes (Require valid Bearer session token)
+  // Protected Routes (Require valid Bearer or HttpOnly cookie session token)
   // ==========================================================================
 
   app.post('/api/auth/logout', requireAuth, async (req, res) => {
     if (req.sessionTokenHash) {
       await deleteSession(req.sessionTokenHash);
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -865,96 +1044,71 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     res.json({ date, availableSlots });
   });
 
-  // Book consultation (blocks double booking deterministically + DB unique index)
+  // Book consultation atomically (validates calendar dates, working hours, interval overlap & consent)
   app.post('/api/consultations', requireAuth, async (req, res) => {
     const parsed = consultationCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid booking input.' });
     }
 
+    const { date, time, durationMinutes } = parsed.data;
+    if (!isValidCalendarDate(date)) {
+      return res.status(400).json({ error: `Invalid calendar date "${date}".` });
+    }
+
     const data = await loadWorkspaceData();
-    const { date, time } = parsed.data;
-    if (!isSlotAvailable(date, time, data.consultations)) {
-      return res.status(409).json({
-        error: `Slot ${date} at ${time} is already booked. Please choose another available time.`,
+    if (
+      !isPermittedBusinessSlot(
+        time,
+        durationMinutes,
+        data.settings.workingHoursStart,
+        data.settings.workingHoursEnd
+      )
+    ) {
+      return res.status(400).json({
+        error: `Slot ${time} (${durationMinutes}m) is outside permitted business hours (${data.settings.workingHoursStart}–${data.settings.workingHoursEnd} WAT).`,
       });
     }
 
-    let client = data.clients.find(
-      (c) =>
-        (parsed.data.clientId && c.id === parsed.data.clientId) ||
-        c.email.toLowerCase() === parsed.data.clientEmail.toLowerCase()
-    );
-
-    const now = new Date().toISOString();
-    if (!client) {
-      client = {
-        id: `cl-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        name: parsed.data.clientName,
-        email: parsed.data.clientEmail.toLowerCase(),
-        company: 'Consultation Booking',
-        stage: 'consultation_booked',
-        interest: parsed.data.title,
-        consentGiven: true,
-        consentTimestamp: now,
-        optedOut: false,
-        sourceChannel: 'manual_entry',
-        createdAt: now,
-        updatedAt: now,
-        notes: parsed.data.notes ?? '',
-      };
-    } else if (!client.optedOut) {
-      client.stage = 'consultation_booked';
-      client.updatedAt = now;
-    }
-    await upsertClient(client);
-
-    const consultation = {
-      id: `con-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      clientId: client.id,
-      clientName: client.name,
-      clientEmail: client.email,
-      title: parsed.data.title,
-      date,
-      time,
-      durationMinutes: parsed.data.durationMinutes,
-      status: date === data.settings.businessDate ? ('on_track' as const) : ('confirmed' as const),
-      bookedAutomatically: parsed.data.bookedAutomatically,
-      reminderSent: true,
-      notes: parsed.data.notes,
-      createdAt: now,
-    };
-
     try {
-      await insertConsultation(consultation);
+      const { client, consultation } = await bookConsultationTransactional({
+        clientId: parsed.data.clientId,
+        clientName: parsed.data.clientName,
+        clientEmail: parsed.data.clientEmail,
+        title: parsed.data.title,
+        date,
+        time,
+        durationMinutes,
+        bookedAutomatically: parsed.data.bookedAutomatically,
+        consentGiven: parsed.data.consentGiven,
+        notes: parsed.data.notes,
+        businessDate: data.settings.businessDate,
+      });
+
+      await addAuditEvent({
+        actor: parsed.data.bookedAutomatically ? 'Calendar Engine' : req.user!.fullName,
+        action: 'consultation_booked',
+        entityType: 'consultation',
+        entityId: consultation.id,
+        summary: `Booked ${consultation.title} for ${client.name} (${date} ${time}, ${durationMinutes}m)`,
+      });
+
+      return res.status(201).json({
+        consultation,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
     } catch (err) {
-      const pgErr = err as { code?: string };
-      if (pgErr.code === '23505') {
+      const errInfo = err as { code?: string; statusCode?: number; message?: string };
+      if (errInfo.statusCode === 400) {
+        return res.status(400).json({ error: errInfo.message || 'Invalid consultation booking input.' });
+      }
+      if (errInfo.code === '23505') {
         return res.status(409).json({
-          error: `Slot ${date} at ${time} was just booked by someone else. Please pick another time.`,
+          error: `Slot ${date} at ${time} overlaps or conflicts with an active consultation.`,
         });
       }
       throw err;
     }
-
-    await stopOpenFollowUpsForClient(
-      client.id,
-      'stopped_converted',
-      'Consultation booked. Automated follow-up stopped.'
-    );
-
-    await addAuditEvent({
-      actor: parsed.data.bookedAutomatically ? 'Calendar Engine' : req.user!.fullName,
-      action: 'consultation_booked',
-      entityType: 'consultation',
-      entityId: consultation.id,
-      summary: `Booked ${consultation.title} for ${client.name} (${date} ${time})`,
-    });
-
-    return res.status(201).json({
-      consultation,
-      workspace: await buildWorkspacePayload(req.user!),
-    });
   });
 
   app.patch('/api/consultations/:id', requireAuth, async (req, res) => {
@@ -986,98 +1140,119 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid follow-up action.' });
 
-    const data = await loadWorkspaceData();
-    const fu = data.followUps.find((f) => f.id === req.params.id);
-    if (!fu) return res.status(404).json({ error: 'Follow-up not found.' });
-    const client = data.clients.find((c) => c.id === fu.clientId);
+    const executeFollowUpAction = async (): Promise<{
+      statusCode: number;
+      body: Record<string, unknown>;
+    }> => {
+      const data = await loadWorkspaceData();
+      const fu = data.followUps.find((f) => f.id === req.params.id);
+      if (!fu) return { statusCode: 404, body: { error: 'Follow-up not found.' } };
+      const client = data.clients.find((c) => c.id === fu.clientId);
 
-    const rule = evaluateFollowUpRule({
-      followUp: fu,
-      clientOptedOut: Boolean(client?.optedOut) || parsed.data.action === 'opt_out',
-      clientReplied: parsed.data.action === 'mark_replied',
-      clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
-    });
+      const rule = evaluateFollowUpRule({
+        followUp: fu,
+        clientOptedOut: Boolean(client?.optedOut) || parsed.data.action === 'opt_out',
+        clientReplied: parsed.data.action === 'mark_replied',
+        clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
+      });
 
-    if (parsed.data.action === 'opt_out' && client) {
-      client.optedOut = true;
-      client.optedOutAt = new Date().toISOString();
-      client.stage = 'opted_out';
-      client.updatedAt = new Date().toISOString();
-      await upsertClient(client);
-    }
+      if (parsed.data.action === 'opt_out' && client) {
+        client.optedOut = true;
+        client.optedOutAt = new Date().toISOString();
+        client.stage = 'opted_out';
+        client.updatedAt = new Date().toISOString();
+        await upsertClient(client);
+      }
 
-    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
-    let summaryMessage = rule.reason;
+      let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
+      let summaryMessage = rule.reason;
 
-    if (parsed.data.action === 'send') {
-      if (!rule.canSend) {
+      if (parsed.data.action === 'send') {
+        if (!rule.canSend) {
+          fu.status = rule.nextStatus;
+          fu.stopReason = rule.reason;
+        } else {
+          const nextAttemptNumber = fu.unansweredCount + 1;
+          const emailResult = await dispatchEmailWithOutbox({
+            idempotencyKey: `fu:${fu.id}:attempt:${nextAttemptNumber}`,
+            entityType: 'followup',
+            entityId: fu.id,
+            to: fu.clientEmail,
+            subject: fu.subject,
+            text: fu.draftMessage,
+            senderName: data.settings.emailSenderName,
+          });
+          if (emailResult.ok) {
+            const today = new Date().toISOString().slice(0, 10);
+            fu.unansweredCount += 1;
+            fu.lastSentAt = emailResult.sentAt;
+            fu.deliveryProviderId = emailResult.providerId;
+            fu.deliveryError = undefined;
+            if (fu.unansweredCount >= fu.maxAttempts) {
+              fu.status = 'stopped_max_attempts';
+              fu.stopReason = 'Reached max of 2 unanswered messages. Further automated outreach stopped.';
+              summaryMessage = `Follow-up attempt ${fu.unansweredCount}/${fu.maxAttempts} accepted by provider; outreach stopped per 2-attempt cap.`;
+            } else {
+              fu.dueDate = addDaysToIsoDate(today, resolveFollowUpRetryDays());
+              fu.status = 'scheduled';
+              fu.stopReason = `Attempt 1 accepted by provider; Attempt 2 scheduled for ${fu.dueDate} if no reply.`;
+              summaryMessage = `Follow-up attempt 1/${fu.maxAttempts} accepted by provider for ${fu.clientEmail}; Attempt 2 scheduled for ${fu.dueDate}.`;
+            }
+            deliveryStatus = 'sent';
+          } else if (emailResult.status === 'not_configured') {
+            fu.status = 'due';
+            fu.deliveryError = emailResult.error;
+            deliveryStatus = 'not_configured';
+            summaryMessage = 'Follow-up kept due — not sent because outbound email is not configured.';
+          } else {
+            fu.status = 'due';
+            fu.deliveryError = emailResult.error;
+            deliveryStatus = 'failed';
+            summaryMessage = `Follow-up delivery failed (retryable): ${emailResult.error}`;
+          }
+        }
+      } else {
         fu.status = rule.nextStatus;
         fu.stopReason = rule.reason;
-      } else {
-        const nextAttemptNumber = fu.unansweredCount + 1;
-        const emailResult = await dispatchEmailWithOutbox({
-          idempotencyKey: `fu:${fu.id}:attempt:${nextAttemptNumber}`,
-          entityType: 'followup',
-          entityId: fu.id,
-          to: fu.clientEmail,
-          subject: fu.subject,
-          text: fu.draftMessage,
-          senderName: data.settings.emailSenderName,
-        });
-        if (emailResult.ok) {
-          const today = new Date().toISOString().slice(0, 10);
-          fu.unansweredCount += 1;
-          fu.lastSentAt = emailResult.sentAt;
-          fu.deliveryProviderId = emailResult.providerId;
-          fu.deliveryError = undefined;
-          if (fu.unansweredCount >= fu.maxAttempts) {
-            fu.status = 'stopped_max_attempts';
-            fu.stopReason = 'Reached max of 2 unanswered messages. Further automated outreach stopped.';
-            summaryMessage = `Follow-up attempt ${fu.unansweredCount}/${fu.maxAttempts} accepted by provider; outreach stopped per 2-attempt cap.`;
-          } else {
-            fu.dueDate = addDaysToIsoDate(today, resolveFollowUpRetryDays());
-            fu.status = 'scheduled';
-            fu.stopReason = `Attempt 1 accepted by provider; Attempt 2 scheduled for ${fu.dueDate} if no reply.`;
-            summaryMessage = `Follow-up attempt 1/${fu.maxAttempts} accepted by provider for ${fu.clientEmail}; Attempt 2 scheduled for ${fu.dueDate}.`;
-          }
-          deliveryStatus = 'sent';
-        } else if (emailResult.status === 'not_configured') {
-          fu.status = 'due';
-          fu.deliveryError = emailResult.error;
-          deliveryStatus = 'not_configured';
-          summaryMessage = 'Follow-up kept due — not sent because outbound email is not configured.';
-        } else {
-          fu.status = 'due';
-          fu.deliveryError = emailResult.error;
-          deliveryStatus = 'failed';
-          summaryMessage = `Follow-up delivery failed (retryable): ${emailResult.error}`;
-        }
       }
-    } else {
-      fu.status = rule.nextStatus;
-      fu.stopReason = rule.reason;
+
+      await updateFollowUp(fu);
+
+      await addAuditEvent({
+        actor: req.user!.fullName,
+        action:
+          parsed.data.action === 'send' && deliveryStatus !== 'sent'
+            ? `followup_send_${deliveryStatus}`
+            : `followup_${parsed.data.action}`,
+        entityType: 'followup',
+        entityId: fu.id,
+        summary: `${fu.clientName}: ${summaryMessage}`,
+      });
+
+      return {
+        statusCode: 200,
+        body: {
+          followUp: fu,
+          rule,
+          deliveryStatus,
+          deliveryMessage: summaryMessage,
+          workspace: await buildWorkspacePayload(req.user!),
+        },
+      };
+    };
+
+    if (parsed.data.action === 'send') {
+      const lockOutcome = await tryRunWithSchedulerLock(executeFollowUpAction);
+      if (!lockOutcome.acquired) {
+        return res.status(409).json({
+          error: 'Scheduler or another follow-up dispatch is currently running. Please retry shortly.',
+        });
+      }
+      return res.status(lockOutcome.value.statusCode).json(lockOutcome.value.body);
     }
 
-    await updateFollowUp(fu);
-
-    await addAuditEvent({
-      actor: req.user!.fullName,
-      action:
-        parsed.data.action === 'send' && deliveryStatus !== 'sent'
-          ? `followup_send_${deliveryStatus}`
-          : `followup_${parsed.data.action}`,
-      entityType: 'followup',
-      entityId: fu.id,
-      summary: `${fu.clientName}: ${summaryMessage}`,
-    });
-
-    return res.json({
-      followUp: fu,
-      rule,
-      deliveryStatus,
-      deliveryMessage: summaryMessage,
-      workspace: await buildWorkspacePayload(req.user!),
-    });
+    const result = await executeFollowUpAction();
+    return res.status(result.statusCode).json(result.body);
   });
 
   // Run deterministic follow-up scheduler tick (manual trigger sharing background worker)
@@ -1206,21 +1381,32 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     try {
       const llm = await answerAssistantWithGemini({ question, citations, opsSummary });
       if (llm) {
+        const claimCheck = isOpsQuery
+          ? { grounded: true as const }
+          : verifyDraftClaimsAgainstCitations({
+              draftReply: llm.answer,
+              category: 'service_info',
+              citations,
+              requiresCitation: true,
+            });
+        const grounded = claimCheck.grounded && (citations.length > 0 || isOpsQuery);
         reply = {
-          answer: llm.answer,
-          grounded: citations.length > 0 || isOpsQuery,
-          confidence:
-            citations.length > 0
+          answer: grounded
+            ? llm.answer
+            : 'I could not confirm every detail of that response strictly from approved BLEN Consult documents. Please review the cited sources or check with the founder.',
+          grounded,
+          confidence: grounded
+            ? citations.length > 0
               ? Math.min(0.97, 0.72 + citations[0].score * 0.25)
-              : isOpsQuery
-                ? 0.92
-                : 0.35,
+              : 0.92
+            : 0.35,
           citations,
-          escalated: citations.length === 0 && !isOpsQuery,
-          escalationReason:
-            citations.length === 0 && !isOpsQuery
-              ? 'No approved BLEN document matched this question; verify with the founder.'
-              : undefined,
+          escalated: !grounded,
+          escalationReason: !grounded
+            ? claimCheck.violation
+              ? `Rule-based claim check failed (${claimCheck.violation}); escalated to founder.`
+              : 'No approved BLEN document matched this question; verify with the founder.'
+            : undefined,
           modelUsed: llm.modelUsed,
           mode: 'gemini_live',
         };
@@ -1268,8 +1454,8 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     return res.json(reply);
   });
 
-  // Run 60-enquiry deterministic rules evaluation against live approved knowledge docs
-  app.post('/api/evaluations/run', requireAuth, async (req, res) => {
+  // Run 60-enquiry deterministic rules evaluation against live approved knowledge docs (Founder-only governance tool)
+  app.post('/api/evaluations/run', requireAuth, requireRole('founder'), async (req, res) => {
     const data = await loadWorkspaceData();
     const allowedAccessLevels = resolveAllowedAccessLevels(
       req.user!.role === 'founder' ? 'founder' : 'staff'

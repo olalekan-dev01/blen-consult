@@ -12,8 +12,8 @@ This plan tracks the actual build sequence under the **Zero-Mock Policy** and ke
 ### Phase 1 — Architecture, Normalized Data & Governance
 - [x] Selected unified TypeScript stack matching the approved proposal's 4-layer architecture ([`docs/ADR-001-architecture.md`](./docs/ADR-001-architecture.md))
 - [x] Connected live **Neon PostgreSQL** with **`pgvector`** enabled
-- [x] Replaced prototype JSONB snapshot with **12 normalized relational tables** tracked by versioned transactional migrations (`server/migrations.ts` → `schema_migrations`) using parameterized SQL
-- [x] Enforced double-booking protection via both deterministic checks and a partial unique DB index `(date, time) WHERE status <> 'cancelled'`
+- [x] Replaced prototype JSONB snapshot with normalized relational tables (`001`–`006` migrations) using parameterized SQL, durable `outbound_messages` leases, `inbound_replies`, and `rate_limits`
+- [x] Enforced double-booking & interval-overlap protection via calendar validation (`isValidCalendarDate`, working hours, `durationMinutes`), `pg_advisory_xact_lock`, and partial unique DB index `(date, time) WHERE status <> 'cancelled'`
 
 ### Phase 2 — Dashboard & Core Operational Views
 - [x] Built all 9 operational views matching the approved design (`Overview`, `Inbox`, `Clients`, `Consultations`, `Follow-ups`, `Knowledge Base`, `Automations`, `Reports`, `Settings`) with formal `/login`, `/enquire`, and `/dashboard/*` client routes
@@ -21,17 +21,18 @@ This plan tracks the actual build sequence under the **Zero-Mock Policy** and ke
 - [x] Added honest empty states across dashboard cards, tables, and reports (`—` until real data exists)
 
 ### Phase 3 — AI Orchestration, Auth & RBAC
-- [x] Implemented stateful `@langchain/langgraph` **5-node** client journey workflow (`server/graph.ts`) plus 2 external deterministic services (follow-up scheduler/email dispatcher & PostgreSQL audit persistence)
-- [x] Removed fabricated `+35s` `firstResponseAt` timestamp and wired DB-first idempotent transactional email dispatch (`outbound_messages` outbox + `server/email.ts`) with honest `approved_queued` / `delivery_failed` states
-- [x] Hardened Neon PostgreSQL TLS (`rejectUnauthorized: true`), fail-fast startup in production, atomic `createInitialFounder` claim, single-client transactional SQL migrations (`pg_advisory_lock` in `server/migrations.ts`), aligned 7-day session TTL, and auth rate limiting
-- [x] Enforced pre-retrieval knowledge `access_level` scoping (`public`, `internal`, `founder_only`) inside both native PostgreSQL `pgvector` SQL and lexical fallback so confidential documents cannot enter public or unauthorized role replies
+- [x] Implemented stateful `@langchain/langgraph` **5-node** client journey workflow (`server/graph.ts`) plus 2 external deterministic services (follow-up/reminder scheduler + email dispatcher & PostgreSQL audit persistence), syncing `workflow_runs.outcome` after real delivery results
+- [x] Removed fabricated `+35s` `firstResponseAt` timestamp and wired atomic `'sending'` outbox leases (`Idempotency-Key` + `'uncertain'` HTTP 5xx/timeout state) with honest `approved_queued` / `delivery_failed` states
+- [x] Hardened Neon PostgreSQL TLS (`rejectUnauthorized: true`), fail-fast startup in production, mandatory `SETUP_TOKEN` when `NODE_ENV=production`, atomic `createInitialFounder` claim, transactional SQL migrations (`pg_advisory_lock` in `server/migrations.ts`), `HttpOnly` cookie session restoration with CSRF checks, and PostgreSQL-backed rate limiting
+- [x] Enforced pre-retrieval knowledge `access_level` scoping (`public`, `internal`, `founder_only`) inside both native `pgvector` SQL and lexical fallback, plus rule-based claim verification (`verifyDraftClaimsAgainstCitations`) on production replies and `/api/assistant/ask`
+- [x] Redacted Founder-only operational telemetry (`auditEvents`, `evalScenarios`, `latestEvaluation`, `latestLiveEvaluation`, `baseline`) from `staff` workspace responses and gated `POST /api/evaluations/run` to `founder`
 - [x] Published GitHub repository at `https://github.com/olalekan-dev01/blen-consult`
-- [x] Added cross-instance locked background follow-up scheduler (`server/scheduler.ts`, default 15 min, `pg_try_advisory_lock`), automatic Attempt 2 retry scheduling (`FOLLOWUP_RETRY_DAYS`, stopping at `stopped_max_attempts`), and NDPA 2023 retention expiry enforcement (`enforceDataRetention` + `POST /api/retention/enforce`)
+- [x] Added cross-instance locked background scheduler (`server/scheduler.ts`, `pg_try_advisory_lock`) with authenticated `/api/webhooks/inbound-email` auto-stopping Attempt 2 on prospect reply, real consultation reminder dispatch (`reminderSent: true` only on acceptance), automatic Attempt 2 retry (`FOLLOWUP_RETRY_DAYS`), and NDPA retention cleanup across settled outbox/inbound records
 - [x] Connected main LangGraph RAG retrieval node directly to native PostgreSQL `pgvector` cosine search (`vectorSearchApprovedDocs`) with lexical fallback logging
-- [x] Implemented separate **live Gemini evaluation** layer (`POST /api/evaluations/run-live`, Founder-only) with deterministic claim-grounding verification (`verifyDraftClaimsAgainstCitations`) tracking model, prompt version, retrieved citations, latency, and errors — never blended with deterministic rules scores
+- [x] Implemented separate **live Gemini evaluation** layer (`POST /api/evaluations/run-live`, Founder-only) with deterministic rule-based claim checks (`verifyDraftClaimsAgainstCitations`), never blended with deterministic rules scores
 - [x] Integrated server-side `@google/genai` (`gemini-helium` Interactions API & `gemini-embedding-2` 768-dim embeddings)
-- [x] Implemented first-run Founder Claim setup (`POST /api/auth/setup`, locked permanently once 1+ user exists)
-- [x] Implemented `scrypt` password hashing, `timingSafeEqual` verification, SHA-256 hashed DB sessions held in React memory only, and Founder-vs-Staff RBAC
+- [x] Implemented first-run Founder Claim setup (`POST /api/auth/setup`, fail-closed with `SETUP_TOKEN` in production, locked permanently once 1+ user exists)
+- [x] Implemented `scrypt` password hashing, `timingSafeEqual` verification, SHA-256 hashed DB sessions (`HttpOnly` cookie + Bearer fallback), and Founder-vs-Staff RBAC
 - [x] Isolated 60-enquiry evaluation benchmark strictly in `server/eval-scenarios.ts` (never mixed with operational data)
 
 ### Phase 4 — Submission Readiness & Open-Source Hygiene
