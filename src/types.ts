@@ -142,6 +142,9 @@ export interface FollowUpRecord {
   createdAt: string;
 }
 
+export type KnowledgeAccessLevel = 'public' | 'internal' | 'founder_only';
+export type KnowledgeAccessScope = 'public' | 'staff' | 'founder';
+
 export interface KnowledgeDoc {
   id: string;
   title: string;
@@ -150,10 +153,28 @@ export interface KnowledgeDoc {
   owner: string;
   version: string;
   approvalStatus: DocApprovalStatus;
-  accessLevel: 'public' | 'internal' | 'founder_only';
+  accessLevel: KnowledgeAccessLevel;
   content: string;
   updatedAt: string;
   embedding?: number[];
+}
+
+export interface OutboundMessageRecord {
+  id: string;
+  idempotencyKey: string;
+  entityType: 'enquiry' | 'followup';
+  entityId: string;
+  recipientEmail: string;
+  subject: string;
+  bodyText: string;
+  senderName: string;
+  status: 'pending' | 'accepted_by_provider' | 'not_configured' | 'failed';
+  providerId?: string;
+  error?: string;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+  acceptedAt?: string;
 }
 
 export interface WorkflowNodeStep {

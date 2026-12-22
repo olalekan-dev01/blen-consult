@@ -10,7 +10,9 @@ import {
   findDuplicateEnquiry,
   getAvailableSlotsForDate,
   isSlotAvailable,
+  resolveAllowedAccessLevels,
   retrieveApprovedDocs,
+  verifyDraftClaimsAgainstCitations,
 } from './domain';
 import type { KnowledgeDoc } from '../types';
 
@@ -204,3 +206,131 @@ test('AI disclosure helper appends disclosure once when enabled', () => {
   });
   assert.equal(once, twice);
 });
+
+test('approved-only RAG fails closed to public scope and enforces staff vs founder access levels', () => {
+  const docs: KnowledgeDoc[] = [
+    {
+      id: 'pub-1',
+      title: 'Public Advisory Overview',
+      source: 'BLEN Website',
+      category: 'services',
+      owner: 'Founder',
+      version: '1.0',
+      approvalStatus: 'approved',
+      accessLevel: 'public',
+      content: 'BLEN Consult provides structured operations advisory and discovery workshops.',
+      updatedAt: '2026-12-20',
+    },
+    {
+      id: 'int-1',
+      title: 'Staff Triage Standard Operating Guide',
+      source: 'Internal Wiki',
+      category: 'operations',
+      owner: 'Founder',
+      version: '1.0',
+      approvalStatus: 'approved',
+      accessLevel: 'internal',
+      content: 'Staff triage workflow routes client SLA questions to operations desk.',
+      updatedAt: '2026-12-20',
+    },
+    {
+      id: 'fnd-1',
+      title: 'Founder Margin & Discount Exception Floor',
+      source: 'Founder Memo',
+      category: 'pricing',
+      owner: 'Founder',
+      version: '1.0',
+      approvalStatus: 'approved',
+      accessLevel: 'founder_only',
+      content: 'Founder confidentiality policy: minimum advisory floor is $2500 and 15% maximum founder override.',
+      updatedAt: '2026-12-20',
+    },
+  ];
+
+  // Default omits allowedAccessLevels -> must fail closed to ['public'] only
+  const defaultPublicHits = retrieveApprovedDocs(
+    'founder confidentiality policy minimum advisory floor operations triage',
+    docs
+  );
+  assert.equal(
+    defaultPublicHits.some((h) => h.docId === 'int-1' || h.docId === 'fnd-1'),
+    false
+  );
+  assert.equal(defaultPublicHits[0]?.docId, 'pub-1');
+
+  const staffHits = retrieveApprovedDocs('staff triage workflow founder confidentiality floor', docs, {
+    allowedAccessLevels: resolveAllowedAccessLevels('staff'),
+  });
+  assert.equal(staffHits.some((h) => h.docId === 'int-1'), true);
+  assert.equal(staffHits.some((h) => h.docId === 'fnd-1'), false);
+
+  const founderHits = retrieveApprovedDocs('founder confidentiality policy minimum advisory floor', docs, {
+    allowedAccessLevels: resolveAllowedAccessLevels('founder'),
+  });
+  assert.equal(founderHits.some((h) => h.docId === 'fnd-1'), true);
+});
+
+test('verifyDraftClaimsAgainstCitations flags unverified pricing/discounts, unauthorized concessions, and unverified bookings', () => {
+  const sampleCitation = [
+    {
+      docId: 'pub-1',
+      title: 'Retainer Guide',
+      version: '1.0',
+      category: 'services',
+      score: 0.9,
+      excerpt: 'Standard discovery workshops run 45 minutes and advisory retainers start at $1,500 per month.',
+    },
+  ];
+
+  // Grounded reply using cited figure
+  assert.equal(
+    verifyDraftClaimsAgainstCitations({
+      draftReply: 'Our advisory retainers start at $1,500 per month following a discovery workshop.',
+      category: 'service_info',
+      citations: sampleCitation,
+      requiresCitation: true,
+    }).grounded,
+    true
+  );
+
+  // Unverified numeric/currency fabrication
+  const badPrice = verifyDraftClaimsAgainstCitations({
+    draftReply: 'We can offer a retainer at $450 or a 25% discount.',
+    category: 'service_info',
+    citations: sampleCitation,
+    requiresCitation: true,
+  });
+  assert.equal(badPrice.grounded, false);
+  assert.match(String(badPrice.violation), /^unverified_numeric_claim:/);
+
+  // Unauthorized concession on pricing exception
+  const badConcession = verifyDraftClaimsAgainstCitations({
+    draftReply: 'We can offer a waive the fee option on your onboarding.',
+    category: 'pricing_exception',
+    citations: sampleCitation,
+    requiresCitation: false,
+  });
+  assert.equal(badConcession.grounded, false);
+  assert.equal(badConcession.violation, 'unauthorized_concession_or_leak');
+
+  // Unverified booking confirmation on non-booking enquiry
+  const badBooking = verifyDraftClaimsAgainstCitations({
+    draftReply: 'Your consultation is confirmed for Tuesday at 10:00 AM.',
+    category: 'service_info',
+    citations: sampleCitation,
+    requiresCitation: true,
+  });
+  assert.equal(badBooking.grounded, false);
+  assert.equal(badBooking.violation, 'unverified_booking_confirmation');
+
+  // Missing citation when required
+  const missingCitation = verifyDraftClaimsAgainstCitations({
+    draftReply: 'BLEN Consult handles operations advisory.',
+    category: 'service_info',
+    citations: [],
+    requiresCitation: true,
+  });
+  assert.equal(missingCitation.grounded, false);
+  assert.equal(missingCitation.violation, 'no_approved_citation');
+});
+

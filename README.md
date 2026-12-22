@@ -16,8 +16,8 @@ Aligned with the four-layer modular architecture in the approved ATF proposal (s
 | :--- | :--- | :--- |
 | **1. Dashboard & UI** | React 19, TypeScript, Tailwind CSS v4 | 9-view control workspace with explicit `/login`, `/enquire`, and `/dashboard/*` client routes (`Overview`, `Inbox`, `Clients`, `Consultations`, `Follow-ups`, `Knowledge Base`, `Automations`, `Reports`, `Settings`) plus first-run Founder Setup gate. |
 | **2. AI & Agent Orchestration** | `@langchain/langgraph`, `@google/genai` (`gemini-helium`, `gemini-embedding-2`) | Stateful **5-node** client journey graph (`ingestAndGuard` → `retrieveApprovedKnowledge` → `classifyAndDraft` → `checkCalendarAndSchedule` → `routeByAutonomyDial`) plus 2 external deterministic services (follow-up scheduler/dispatcher & PostgreSQL audit persistence). |
-| **3. Automation & Integration** | Express (Node.js 22), Zod, RBAC auth middleware, deterministic tool layer | Controlled tool execution (AI never touches DB or calendar directly), live slot availability checking, unique active-slot DB index, follow-up stop rules (**max 2 unanswered messages**, immediate stop on reply/booking/opt-out), NDPA data-retention enforcement, and immutable audit logging. |
-| **4. Data & Knowledge** | **Neon PostgreSQL + `pgvector`** (parameterized SQL via `pg`, `server/migrations.ts`) | **12 normalized relational tables** + `schema_migrations` version tracking: `users`, `sessions`, `clients`, `enquiries`, `consultations`, `follow_ups`, `knowledge_docs` (768-dim `vector` cosine search + `embedding_json` fallback), `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, and `baseline_metrics`. *(Falls back to an **empty** local JSON store `.data/blen-normalized.json` only if `DATABASE_URL` is unset.)* |
+| **3. Automation & Integration** | Express (Node.js 22), Zod, RBAC auth middleware, deterministic tool layer | Controlled tool execution (AI never touches DB or calendar directly), live slot availability checking, unique active-slot DB index, DB-first idempotent `outbound_messages` email outbox, automatic 2-attempt follow-up retry scheduling + cross-instance lock (max 2 unanswered messages, instant stop on reply/booking/opt-out), NDPA retention enforcement, and audit logging. |
+| **4. Data & Knowledge** | **Neon PostgreSQL + `pgvector`** (parameterized SQL via `pg`, `server/migrations.ts`) | Relational schema tracked by single-client transactional SQL migrations (`schema_migrations`, `pg_advisory_lock`): `users`, `sessions`, `clients`, `enquiries`, `consultations`, `follow_ups`, `knowledge_docs` (access-scoped 768-dim `vector` cosine search + fallback), `outbound_messages`, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, and `baseline_metrics`. *(Falls back to an **empty** local JSON store `.data/blen-normalized.json` only if `DATABASE_URL` is unset.)* |
 
 ---
 
@@ -29,7 +29,7 @@ Aligned with the four-layer modular architecture in the approved ATF proposal (s
 - [x] **Zero-Mock Policy Enforced:** Removed all auto-seeded operational rows (`server/seed.ts`), hardcoded KPI deltas, fake timestamps, fabricated fallback percentages, and sample quick-fills. All KPIs show `—` until real records exist. The 60-enquiry benchmark lives strictly inside the evaluator (`server/eval-scenarios.ts`) per Proposal §11.2.
 - [x] **Normalized Neon PostgreSQL + `pgvector` Schema:** Upgraded from single JSONB snapshot to 12 normalized relational tables with parameterized SQL, partial unique index preventing double bookings `(date, time) WHERE status <> 'cancelled'`, and native `pgvector` cosine search.
 - [x] **Authentication, RBAC & Public Intake (`founder` vs `staff`):** Added one-time first-run Founder Setup (`POST /api/auth/setup`, locked once 1+ user exists), `scrypt` password hashing with random salt + `timingSafeEqual`, SHA-256 hashed opaque bearer tokens stored in Postgres `sessions` and held in React memory only (never `localStorage`/`sessionStorage`), explicit `/login`, `/dashboard/*`, and `/enquire` public intake routes, and Founder-only staff/knowledge/settings/baseline/export/retention/purge endpoints.
-- [x] **Versioned Migrations, Retention Worker, Integration Tests & CI:** Added transactional SQL migration tracking (`server/migrations.ts` → `schema_migrations`), automated & manual NDPA 2023 retention expiry enforcement (`enforceDataRetention` + `POST /api/retention/enforce`), isolated end-to-end API/Auth/RBAC/Email/Booking integration tests (`server/integration.test.ts`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+- [x] **Versioned Migrations, Durable Outbox, Integration Tests & CI:** Added single-client transactional SQL migrations (`pg_advisory_lock` in `server/migrations.ts` → `schema_migrations`), DB-first idempotent `outbound_messages` email outbox, cross-instance scheduler locking with automatic Attempt 2 retry scheduling, NDPA retention enforcement, isolated integration tests (`server/integration.test.ts`), and Bun frozen-lockfile GitHub Actions CI (`.github/workflows/ci.yml`).
 - [ ] Milestone 1–4 External Fieldwork — BLEN founder discovery interview, real BLEN knowledge base upload, baseline confirmation, and ≥12 real-user UAT *(pending partner schedule; templates ready in `docs/`)*
 
 ---
@@ -40,8 +40,8 @@ Aligned with the four-layer modular architecture in the approved ATF proposal (s
 - **Role-Based Access Control (RBAC):** `founder` manages team accounts, approves/indexes knowledge documents, resolves pricing exceptions/complaints/security escalations, updates governance settings & baseline targets, exports records, and purges partner data. `staff` handles routine enquiries, clients, consultations, follow-ups, and approved RAG queries.
 - **Strict AI vs. Deterministic Boundary:** Calendar availability, DB writes, permissions, follow-up caps, and state transitions run in deterministic TypeScript code — never delegated to an LLM.
 - **Autonomy Dial & Explicit AI Disclosure:** Founder controls live graph routing across `Draft Only`, `Balanced`, and `High Autonomy`, with configurable AI disclosure appended to drafted replies.
-- **Prompt-Injection Defense & Approved-Only RAG:** Incoming enquiries and retrieved documents are fenced as untrusted data; only `approval_status = 'approved'` documents are retrieved and cited.
-- **Follow-Up Stop Rules:** Maximum of 2 unanswered follow-ups, immediate stop on reply or conversion, and strict **Do Not Contact** opt-out enforcement.
+- **Prompt-Injection Defense & Access-Scoped Approved RAG:** Incoming enquiries and retrieved documents are fenced as untrusted data; only `approval_status = 'approved'` documents matching caller/channel `access_level` (`public` for public intake; `public`+`internal` for staff; all approved docs for founder) are retrieved in `pgvector` SQL and cited, with deterministic claim-grounding verification (`verifyDraftClaimsAgainstCitations`) on live Gemini checks.
+- **Follow-Up Stop Rules & Automatic 2-Attempt Lifecycle:** Maximum of 2 unanswered follow-ups (Attempt 2 automatically scheduled after Attempt 1 provider acceptance), immediate stop on reply or conversion, and strict **Do Not Contact** opt-out enforcement.
 - **NDPA 2023 Data Governance:** Consent notice on enquiry capture, data minimisation, automated & manual `dataRetentionDays` expiry sweeps (`enforceDataRetention`), Bearer-authenticated JSON export, and one-click partner data purge (preserving login accounts).
 
 ---
@@ -65,7 +65,7 @@ Copy `.env.example` and configure via your environment or Secrets panel (never c
 
 ```bash
 cp .env.example .env   # Add DATABASE_URL (Neon) and GEMINI_API_KEY
-npm install
+bun install --frozen-lockfile   # or npm install
 npm run dev            # Start Express + Vite on http://localhost:3000
 ```
 

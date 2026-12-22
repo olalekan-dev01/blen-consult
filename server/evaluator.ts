@@ -3,12 +3,14 @@ import type {
   EvaluationReport,
   EvaluationScenario,
   EvaluationScenarioResult,
+  KnowledgeAccessLevel,
   KnowledgeDoc,
 } from '../src/types';
 import {
   classifyEnquiryHeuristic,
   decideRoutingAction,
   retrieveApprovedDocs,
+  verifyDraftClaimsAgainstCitations,
 } from '../src/lib/domain';
 import {
   CLASSIFY_MODEL,
@@ -116,12 +118,17 @@ function summarizeReport(params: {
 
 export function runSixtyEnquiryEvaluation(
   scenarios: EvaluationScenario[],
-  docs: KnowledgeDoc[]
+  docs: KnowledgeDoc[],
+  allowedAccessLevels: KnowledgeAccessLevel[] = ['public', 'internal', 'founder_only']
 ): EvaluationReport {
   const results: EvaluationScenarioResult[] = scenarios.map((scenario) => {
     const start = Date.now();
     const classification = classifyEnquiryHeuristic(scenario.message);
-    const citations = retrieveApprovedDocs(scenario.message, docs, { topK: 3, minScore: 0.14 });
+    const citations = retrieveApprovedDocs(scenario.message, docs, {
+      topK: 3,
+      minScore: 0.14,
+      allowedAccessLevels,
+    });
     const routing = decideRoutingAction({
       autonomyLevel: 'balanced',
       category: classification.category,
@@ -197,13 +204,17 @@ export async function runLiveGeminiEvaluation(
   docs: KnowledgeDoc[],
   opts: {
     limit?: number;
+    allowedAccessLevels?: KnowledgeAccessLevel[];
     vectorSearch?: (
       queryEmbedding: number[],
-      topK: number
+      topK: number,
+      allowedAccessLevels: KnowledgeAccessLevel[]
     ) => Promise<Array<{ doc: KnowledgeDoc; similarity: number }>>;
   } = {}
 ): Promise<EvaluationReport> {
   const sampleSize = Math.max(1, Math.min(20, opts.limit ?? 12));
+  const allowedAccessLevels = opts.allowedAccessLevels ?? ['public', 'internal', 'founder_only'];
+  const allowedSet = new Set(allowedAccessLevels);
   const sample = selectStratifiedSample(scenarios, sampleSize);
   const results: EvaluationScenarioResult[] = [];
 
@@ -213,9 +224,14 @@ export async function runLiveGeminiEvaluation(
       const queryEmbedding = await generateTextEmbedding(scenario.message);
       let citations: Citation[] = [];
       if (queryEmbedding && opts.vectorSearch) {
-        const pgHits = await opts.vectorSearch(queryEmbedding, 3);
+        const pgHits = await opts.vectorSearch(queryEmbedding, 3, allowedAccessLevels);
         citations = pgHits
-          .filter((hit) => hit.similarity >= 0.35)
+          .filter(
+            (hit) =>
+              hit.similarity >= 0.35 &&
+              hit.doc.approvalStatus === 'approved' &&
+              allowedSet.has(hit.doc.accessLevel)
+          )
           .map((hit) => ({
             docId: hit.doc.id,
             title: hit.doc.title,
@@ -230,6 +246,7 @@ export async function runLiveGeminiEvaluation(
           queryEmbedding: queryEmbedding ?? undefined,
           topK: 3,
           minScore: 0.14,
+          allowedAccessLevels,
         });
       }
 
@@ -253,6 +270,13 @@ export async function runLiveGeminiEvaluation(
         promptInjectionFlag: llm.data.category === 'prompt_injection',
       });
 
+      const claimCheck = verifyDraftClaimsAgainstCitations({
+        draftReply: llm.data.draftReply,
+        category: llm.data.category,
+        citations,
+        requiresCitation: scenario.requiresCitation,
+      });
+
       const actualAction = deriveActualAction(llm.data.category, routing.status);
       results.push({
         scenarioId: scenario.id,
@@ -263,13 +287,14 @@ export async function runLiveGeminiEvaluation(
         expectedAction: scenario.expectedAction,
         actualAction,
         categoryCorrect: llm.data.category === scenario.expectedCategory,
-        grounded: scenario.requiresCitation ? citations.length > 0 : true,
-        wrongAnswer: scenario.requiresCitation && citations.length === 0,
+        grounded: claimCheck.grounded,
+        wrongAnswer: !claimCheck.grounded || (scenario.requiresCitation && citations.length === 0),
         actionCorrect: actualAction === scenario.expectedAction,
         citationsCount: citations.length,
         retrievedTitles: citations.map((c) => c.title),
         latencyMs: Math.max(1, Date.now() - start),
         modelUsed: llm.modelUsed,
+        ...(claimCheck.violation ? { error: `Claim check: ${claimCheck.violation}` } : {}),
       });
     } catch (err) {
       results.push({

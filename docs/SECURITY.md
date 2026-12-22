@@ -22,10 +22,10 @@
 
 - **Strict AI vs. deterministic boundary:** Calendar availability, database writes, permission checks, follow-up limits, opt-outs, and workflow state transitions are executed strictly by deterministic TypeScript code — never delegated to the LLM.
 - **Prompt-injection defense:** Incoming messages are treated as untrusted input and scanned by rule-based guards (`detectPromptInjection`) before LLM classification or tool routing. Flagged requests are quarantined and escalated to the founder.
-- **Approved-only RAG:** Retrieval queries filter strictly on `approval_status = 'approved'`. Draft and outdated documents are excluded from both lexical search and `pgvector` cosine queries. Uncovered topics escalate cleanly rather than inventing policies or prices.
+- **Approved & access-scoped RAG:** Retrieval queries filter strictly on `approval_status = 'approved'` **and** caller/channel `access_level` **inside both PostgreSQL `pgvector` SQL and lexical fallback** (failing closed to `['public']` by default so `internal` and `founder_only` documents can never leak into public intake replies, and `founder_only` docs never enter `staff` queries). Uncovered topics escalate cleanly rather than inventing policies or prices, and live Gemini outputs are checked by `verifyDraftClaimsAgainstCitations`.
 - **Human oversight (Autonomy Dial):** Configurable across `Draft Only`, `Balanced`, and `High Autonomy`. Sensitive categories (`pricing_exception`, `complaint`, `prompt_injection`, `knowledge_gap`) always pause for human approval regardless of autonomy setting.
 - **Explicit AI disclosure:** Drafted replies automatically append the configurable BLEN Consult AI disclosure footer when enabled.
-- **Opt-out & follow-up caps:** Opt-out keywords trigger immediate `opted_out = true` and stop all open follow-ups. Automated follow-ups stop deterministically after a maximum of 2 unanswered messages, on prospect reply, or on consultation booking.
+- **Opt-out & follow-up caps:** Opt-out keywords trigger immediate `opted_out = true` and stop all open follow-ups. Automated follow-ups schedule Attempt 2 automatically after Attempt 1 provider acceptance (`FOLLOWUP_RETRY_DAYS`, default 2 days) and stop deterministically after Attempt 2 (`stopped_max_attempts`), on reply, or on booking.
 
 ## 4. NDPA 2023 Data Protection
 
@@ -35,6 +35,9 @@
 
 ## 5. Known Production Hardening Items (Post-MVP / Pre-Public Launch)
 
-- **Implemented hardening:** Per-IP sliding-window rate limiting on `/api/auth/login` (10 / 15 min), `/api/auth/setup` (5 / 15 min), and `/api/public/enquiries` (20 / 15 min); strict PostgreSQL TLS certificate verification (`rejectUnauthorized: true`) for remote hosts; atomic `pg_advisory_xact_lock` on first-run Founder claim with optional `SETUP_TOKEN`; aligned 7-day session expiry across `server/auth.ts` and `server/db.ts`; versioned transactional database migrations (`server/migrations.ts` → `schema_migrations`); automated & manual NDPA data-retention expiry enforcement; fail-fast startup when `DATABASE_URL` fails or is missing in production.
-- **Remaining before public launch:** Durable distributed rate-limit store (e.g., Redis/PostgreSQL) and server-side secure session cookie restoration if cross-refresh persistence is required.
-- Add automated backup verification and external error/security monitoring (e.g., Sentry or Langfuse) during pilot rollout.
+- **Implemented hardening:** Per-IP sliding-window rate limiting on `/api/auth/login` (10 / 15 min), `/api/auth/setup` (5 / 15 min), and `/api/public/enquiries` (20 / 15 min); strict PostgreSQL TLS certificate verification (`rejectUnauthorized: true`) for remote hosts; atomic `pg_advisory_xact_lock` on first-run Founder claim with optional `SETUP_TOKEN`; aligned 7-day session expiry across `server/auth.ts` and `server/db.ts`; single-client transactional SQL migrations guarded by a cross-instance `pg_advisory_lock` (`server/migrations.ts` → `schema_migrations`); cross-instance scheduler lock (`pg_try_advisory_lock`) + durable DB-first `outbound_messages` outbox preventing duplicate/orphaned outbound emails; automated & manual NDPA data-retention expiry enforcement; fail-fast startup when `DATABASE_URL` fails or is missing in production.
+- **Remaining before public launch:**
+  - Require `SETUP_TOKEN` unconditionally in non-local production environments if internet-exposed prior to Founder onboarding.
+  - Durable distributed rate-limit store (e.g., Redis/PostgreSQL) and `HttpOnly` cookie session restoration if cross-refresh dashboard persistence is desired.
+  - Inbound reply webhook/polling integration (e.g., email provider webhook) so prospect replies automatically trigger `stopped_replied` without relying solely on staff `Mark replied`.
+  - Automated database backup verification and external error/security monitoring (e.g., Sentry or Langfuse) during pilot rollout.

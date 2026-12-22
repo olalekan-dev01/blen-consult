@@ -1,17 +1,26 @@
-import type { Pool } from 'pg';
+import type { Pool, QueryResultRow } from 'pg';
+
+export interface SqlQueryClient {
+  query: <R extends QueryResultRow = Record<string, unknown>>(
+    text: string,
+    params?: unknown[]
+  ) => Promise<{ rows: R[]; rowCount?: number | null }>;
+}
 
 export interface MigrationDefinition {
   version: string;
   description: string;
-  up: (pool: Pool, context: { pgvectorEnabled: boolean }) => Promise<void>;
+  up: (db: SqlQueryClient, context: { pgvectorEnabled: boolean }) => Promise<void>;
 }
+
+const MIGRATION_ADVISORY_LOCK_ID = 842910441;
 
 const MIGRATIONS: MigrationDefinition[] = [
   {
     version: '001_initial_schema',
     description: 'Create core 12 normalized relational tables and unique active consultation index',
-    up: async (pool) => {
-      await pool.query(`
+    up: async (db) => {
+      await db.query(`
         CREATE TABLE IF NOT EXISTS users (
           id TEXT PRIMARY KEY,
           email TEXT NOT NULL UNIQUE,
@@ -194,8 +203,8 @@ const MIGRATIONS: MigrationDefinition[] = [
   {
     version: '002_outbound_email_tracking',
     description: 'Add provider delivery ID and error columns to enquiries and follow_ups',
-    up: async (pool) => {
-      await pool.query(`
+    up: async (db) => {
+      await db.query(`
         ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS delivery_provider_id TEXT;
         ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS delivery_error TEXT;
         ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS delivery_provider_id TEXT;
@@ -206,8 +215,8 @@ const MIGRATIONS: MigrationDefinition[] = [
   {
     version: '003_evaluation_modes',
     description: 'Separate deterministic rules evaluations from live Gemini model runs',
-    up: async (pool) => {
-      await pool.query(`
+    up: async (db) => {
+      await db.query(`
         ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'deterministic_rules';
         ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS model_used TEXT;
         ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS prompt_version TEXT;
@@ -219,9 +228,34 @@ const MIGRATIONS: MigrationDefinition[] = [
   {
     version: '004_pgvector_knowledge_embeddings',
     description: 'Add 768-dimension pgvector embedding column to knowledge_docs when vector extension is enabled',
-    up: async (pool, context) => {
+    up: async (db, context) => {
       if (!context.pgvectorEnabled) return;
-      await pool.query('ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS embedding vector(768)');
+      await db.query('ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS embedding vector(768)');
+    },
+  },
+  {
+    version: '005_outbound_messages_outbox',
+    description: 'Create durable outbound_messages outbox table with unique idempotency keys',
+    up: async (db) => {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS outbound_messages (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          entity_type TEXT NOT NULL CHECK (entity_type IN ('enquiry', 'followup')),
+          entity_id TEXT NOT NULL,
+          recipient_email TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          body_text TEXT NOT NULL,
+          sender_name TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'accepted_by_provider', 'not_configured', 'failed')),
+          provider_id TEXT,
+          error TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          accepted_at TIMESTAMPTZ
+        );
+      `);
     },
   },
 ];
@@ -230,44 +264,49 @@ export async function runDatabaseMigrations(
   pool: Pool,
   context: { pgvectorEnabled: boolean }
 ): Promise<string[]> {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version TEXT PRIMARY KEY,
-      description TEXT NOT NULL,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_ID]);
 
-  const appliedRes = await pool.query('SELECT version FROM schema_migrations ORDER BY version ASC');
-  const applied = new Set(appliedRes.rows.map((r) => String(r.version)));
-
-  for (const migration of MIGRATIONS) {
-    if (applied.has(migration.version)) continue;
-
-    // 004_pgvector depends on optional pgvector support; skip recording if disabled so it can apply later
-    if (migration.version === '004_pgvector_knowledge_embeddings' && !context.pgvectorEnabled) {
-      continue;
-    }
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await migration.up(pool, context);
-      await client.query(
-        `INSERT INTO schema_migrations (version, description)
-         VALUES ($1, $2)
-         ON CONFLICT (version) DO NOTHING`,
-        [migration.version, migration.description]
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      await client.query('COMMIT');
-      applied.add(migration.version);
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
+    `);
 
-  return Array.from(applied).sort();
+    const appliedRes = await client.query('SELECT version FROM schema_migrations ORDER BY version ASC');
+    const applied = new Set(appliedRes.rows.map((r) => String(r.version)));
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+
+      // 004_pgvector depends on optional pgvector support; skip recording if disabled so it can apply later
+      if (migration.version === '004_pgvector_knowledge_embeddings' && !context.pgvectorEnabled) {
+        continue;
+      }
+
+      await client.query('BEGIN');
+      try {
+        await migration.up(client, context);
+        await client.query(
+          `INSERT INTO schema_migrations (version, description)
+           VALUES ($1, $2)
+           ON CONFLICT (version) DO NOTHING`,
+          [migration.version, migration.description]
+        );
+        await client.query('COMMIT');
+        applied.add(migration.version);
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      }
+    }
+
+    return Array.from(applied).sort();
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_ID]).catch(() => {});
+    client.release();
+  }
 }

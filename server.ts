@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -42,7 +43,7 @@ import {
   upsertKnowledgeDoc,
   vectorSearchApprovedDocs,
 } from './server/db';
-import { isEmailProviderConfigured, sendOutboundEmail } from './server/email';
+import { dispatchEmailWithOutbox, isEmailProviderConfigured } from './server/email';
 import { EVALUATION_SCENARIOS } from './server/eval-scenarios';
 import { runLiveGeminiEvaluation, runSixtyEnquiryEvaluation } from './server/evaluator';
 import {
@@ -52,7 +53,9 @@ import {
 } from './server/gemini';
 import { runEnquiryWorkflow } from './server/graph';
 import {
+  addDaysToIsoDate,
   getSchedulerStatus,
+  resolveFollowUpRetryDays,
   runFollowUpSchedulerTick,
   startBackgroundScheduler,
 } from './server/scheduler';
@@ -61,9 +64,17 @@ import {
   evaluateFollowUpRule,
   getAvailableSlotsForDate,
   isSlotAvailable,
+  resolveAllowedAccessLevels,
   retrieveApprovedDocs,
 } from './src/lib/domain';
-import type { AssistantReply, AuthUser, Citation, UserRole, WorkspacePayload } from './src/types';
+import type {
+  AssistantReply,
+  AuthUser,
+  Citation,
+  KnowledgeAccessScope,
+  UserRole,
+  WorkspacePayload,
+} from './src/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -245,47 +256,36 @@ async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePa
 
 async function handleEnquirySubmission(
   input: z.infer<typeof enquirySchema>,
-  actorLabel: string
+  actorLabel: string,
+  accessScope: KnowledgeAccessScope = 'public'
 ) {
   const data = await loadWorkspaceData();
+  const allowedAccessLevels = resolveAllowedAccessLevels(accessScope);
+  const scopedKnowledgeDocs = data.knowledgeDocs.filter(
+    (d) => d.approvalStatus === 'approved' && allowedAccessLevels.includes(d.accessLevel)
+  );
+
   const result = await runEnquiryWorkflow({
     ...input,
     existingClients: data.clients,
     existingEnquiries: data.enquiries,
     existingConsultations: data.consultations,
-    knowledgeDocs: data.knowledgeDocs,
+    knowledgeDocs: scopedKnowledgeDocs,
+    allowedAccessLevels,
     settings: data.settings,
-    vectorSearch: vectorSearchApprovedDocs,
+    vectorSearch: (queryEmbedding, topK, levels) =>
+      vectorSearchApprovedDocs(queryEmbedding, topK, levels ?? allowedAccessLevels),
   });
 
-  // For auto-handled enquiries, only record finalReply / firstResponseAt / resolvedAt
-  // after an actual outbound email has been accepted by the provider.
-  if (
+  const eligibleAutoReply =
     result.enquiry.status === 'auto_handled' &&
     !result.isDuplicate &&
-    !result.optedOutClientId
-  ) {
-    const emailResult = await sendOutboundEmail({
-      to: result.enquiry.clientEmail,
-      subject: `Re: ${result.enquiry.subject}`,
-      text: result.enquiry.draftReply,
-      senderName: data.settings.emailSenderName,
-    });
-    if (emailResult.ok) {
-      result.enquiry.finalReply = result.enquiry.draftReply;
-      result.enquiry.firstResponseAt = emailResult.sentAt;
-      result.enquiry.resolvedAt = emailResult.sentAt;
-      result.enquiry.deliveryProviderId = emailResult.providerId;
-      result.enquiry.deliveryError = undefined;
-    } else if (emailResult.status === 'not_configured') {
-      result.enquiry.status = 'approved_queued';
-      result.enquiry.finalReply = result.enquiry.draftReply;
-      result.enquiry.deliveryError = emailResult.error;
-    } else {
-      result.enquiry.status = 'delivery_failed';
-      result.enquiry.finalReply = result.enquiry.draftReply;
-      result.enquiry.deliveryError = emailResult.error;
-    }
+    !result.optedOutClientId;
+
+  // Persist records and outbox intent BEFORE network email send so DB errors never orphan outbound messages
+  if (eligibleAutoReply) {
+    result.enquiry.status = 'approved_queued';
+    result.enquiry.finalReply = result.enquiry.draftReply;
   }
 
   await upsertClient(result.client);
@@ -298,10 +298,7 @@ async function handleEnquirySubmission(
       'stopped_optout',
       'Contact opted out. Automated outreach permanently stopped.'
     );
-  } else if (
-    result.enquiry.category === 'consultation_booking' &&
-    (result.enquiry.status === 'auto_handled' || result.enquiry.status === 'approved_queued')
-  ) {
+  } else if (result.enquiry.category === 'consultation_booking' && eligibleAutoReply) {
     await insertFollowUp({
       id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       clientId: result.client.id,
@@ -316,6 +313,32 @@ async function handleEnquirySubmission(
       status: 'scheduled',
       createdAt: new Date().toISOString(),
     });
+  }
+
+  if (eligibleAutoReply) {
+    const emailResult = await dispatchEmailWithOutbox({
+      idempotencyKey: `enq:${result.enquiry.id}:initial`,
+      entityType: 'enquiry',
+      entityId: result.enquiry.id,
+      to: result.enquiry.clientEmail,
+      subject: `Re: ${result.enquiry.subject}`,
+      text: result.enquiry.draftReply,
+      senderName: data.settings.emailSenderName,
+    });
+    if (emailResult.ok) {
+      result.enquiry.status = 'auto_handled';
+      result.enquiry.firstResponseAt = emailResult.sentAt;
+      result.enquiry.resolvedAt = emailResult.sentAt;
+      result.enquiry.deliveryProviderId = emailResult.providerId;
+      result.enquiry.deliveryError = undefined;
+    } else if (emailResult.status === 'not_configured') {
+      result.enquiry.status = 'approved_queued';
+      result.enquiry.deliveryError = emailResult.error;
+    } else {
+      result.enquiry.status = 'delivery_failed';
+      result.enquiry.deliveryError = emailResult.error;
+    }
+    await updateEnquiry(result.enquiry);
   }
 
   await addAuditEvent({
@@ -543,7 +566,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     }
 
     try {
-      const result = await handleEnquirySubmission(parsed.data, 'Public Web Form');
+      const result = await handleEnquirySubmission(parsed.data, 'Public Web Form', 'public');
       const referenceCode = `BLEN-${result.enquiry.id.slice(-6).toUpperCase()}`;
       return res.status(201).json({
         received: true,
@@ -638,15 +661,26 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     return res.json({ workspace: await buildWorkspacePayload(req.user!) });
   });
 
-  // Submit enquiry internally -> executes real @langchain/langgraph 7-step workflow
+  // Submit enquiry internally -> executes real @langchain/langgraph 5-node workflow
   app.post('/api/enquiries', requireAuth, async (req, res) => {
     const parsed = enquirySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid enquiry input.' });
     }
 
+    const accessScope: KnowledgeAccessScope =
+      parsed.data.channel === 'website_form'
+        ? 'public'
+        : req.user!.role === 'founder' && parsed.data.channel === 'manual_entry'
+          ? 'founder'
+          : 'staff';
+
     try {
-      const result = await handleEnquirySubmission(parsed.data, `LangGraph (${req.user!.fullName})`);
+      const result = await handleEnquirySubmission(
+        parsed.data,
+        `LangGraph (${req.user!.fullName})`,
+        accessScope
+      );
       return res.status(201).json({
         enquiry: result.enquiry,
         workflowRun: result.workflowRun,
@@ -687,7 +721,11 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     if (action === 'approve_send') {
       const outboundText = replyText?.trim() || enquiry.draftReply;
       enquiry.finalReply = outboundText;
-      const emailResult = await sendOutboundEmail({
+      const digest = createHash('sha256').update(outboundText).digest('hex').slice(0, 12);
+      const emailResult = await dispatchEmailWithOutbox({
+        idempotencyKey: `enq:${enquiry.id}:approve:${digest}`,
+        entityType: 'enquiry',
+        entityId: enquiry.id,
         to: enquiry.clientEmail,
         subject: `Re: ${enquiry.subject}`,
         text: outboundText,
@@ -702,7 +740,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         enquiry.deliveryProviderId = emailResult.providerId;
         enquiry.deliveryError = undefined;
         deliveryStatus = 'sent';
-        deliveryMessage = 'Reply approved and dispatched via outbound email.';
+        deliveryMessage = 'Reply approved and accepted by outbound email provider.';
       } else if (emailResult.status === 'not_configured') {
         enquiry.status = 'approved_queued';
         enquiry.handledBy = 'human_approved';
@@ -976,24 +1014,33 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         fu.status = rule.nextStatus;
         fu.stopReason = rule.reason;
       } else {
-        const emailResult = await sendOutboundEmail({
+        const nextAttemptNumber = fu.unansweredCount + 1;
+        const emailResult = await dispatchEmailWithOutbox({
+          idempotencyKey: `fu:${fu.id}:attempt:${nextAttemptNumber}`,
+          entityType: 'followup',
+          entityId: fu.id,
           to: fu.clientEmail,
           subject: fu.subject,
           text: fu.draftMessage,
           senderName: data.settings.emailSenderName,
         });
         if (emailResult.ok) {
+          const today = new Date().toISOString().slice(0, 10);
           fu.unansweredCount += 1;
           fu.lastSentAt = emailResult.sentAt;
           fu.deliveryProviderId = emailResult.providerId;
           fu.deliveryError = undefined;
-          fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
-          fu.stopReason =
-            fu.unansweredCount >= fu.maxAttempts
-              ? 'Reached max of 2 unanswered messages. Further automated outreach stopped.'
-              : undefined;
+          if (fu.unansweredCount >= fu.maxAttempts) {
+            fu.status = 'stopped_max_attempts';
+            fu.stopReason = 'Reached max of 2 unanswered messages. Further automated outreach stopped.';
+            summaryMessage = `Follow-up attempt ${fu.unansweredCount}/${fu.maxAttempts} accepted by provider; outreach stopped per 2-attempt cap.`;
+          } else {
+            fu.dueDate = addDaysToIsoDate(today, resolveFollowUpRetryDays());
+            fu.status = 'scheduled';
+            fu.stopReason = `Attempt 1 accepted by provider; Attempt 2 scheduled for ${fu.dueDate} if no reply.`;
+            summaryMessage = `Follow-up attempt 1/${fu.maxAttempts} accepted by provider for ${fu.clientEmail}; Attempt 2 scheduled for ${fu.dueDate}.`;
+          }
           deliveryStatus = 'sent';
-          summaryMessage = `Follow-up emailed to ${fu.clientEmail} (attempt ${fu.unansweredCount}/${fu.maxAttempts}).`;
         } else if (emailResult.status === 'not_configured') {
           fu.status = 'due';
           fu.deliveryError = emailResult.error;
@@ -1113,19 +1160,20 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     }
 
     const data = await loadWorkspaceData();
-    const allowedDocs =
-      req.user!.role === 'founder'
-        ? data.knowledgeDocs
-        : data.knowledgeDocs.filter((d) => d.accessLevel !== 'founder_only');
+    const allowedAccessLevels = resolveAllowedAccessLevels(
+      req.user!.role === 'founder' ? 'founder' : 'staff'
+    );
+    const allowedDocs = data.knowledgeDocs.filter((d) =>
+      allowedAccessLevels.includes(d.accessLevel)
+    );
     const question = parsed.data.question;
     const queryEmbedding = await generateTextEmbedding(question);
 
     let citations: Citation[] = [];
     if (queryEmbedding) {
-      const vecHits = await vectorSearchApprovedDocs(queryEmbedding, 3);
+      const vecHits = await vectorSearchApprovedDocs(queryEmbedding, 3, allowedAccessLevels);
       citations = vecHits
-        .filter((h) => req.user!.role === 'founder' || h.doc.accessLevel !== 'founder_only')
-        .filter((h) => h.similarity >= 0.25)
+        .filter((h) => allowedAccessLevels.includes(h.doc.accessLevel) && h.similarity >= 0.25)
         .map((h) => ({
           docId: h.doc.id,
           title: h.doc.title,
@@ -1141,6 +1189,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         queryEmbedding: queryEmbedding ?? undefined,
         topK: 3,
         minScore: 0.14,
+        allowedAccessLevels,
       });
     }
 
@@ -1222,7 +1271,14 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
   // Run 60-enquiry deterministic rules evaluation against live approved knowledge docs
   app.post('/api/evaluations/run', requireAuth, async (req, res) => {
     const data = await loadWorkspaceData();
-    const report = runSixtyEnquiryEvaluation(EVALUATION_SCENARIOS, data.knowledgeDocs);
+    const allowedAccessLevels = resolveAllowedAccessLevels(
+      req.user!.role === 'founder' ? 'founder' : 'staff'
+    );
+    const report = runSixtyEnquiryEvaluation(
+      EVALUATION_SCENARIOS,
+      data.knowledgeDocs,
+      allowedAccessLevels
+    );
     await insertEvaluationRun(report);
 
     await addAuditEvent({
@@ -1248,9 +1304,12 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     const limit = parsed.success ? parsed.data.limit : 12;
 
     const data = await loadWorkspaceData();
+    const allowedAccessLevels = resolveAllowedAccessLevels('founder');
     const report = await runLiveGeminiEvaluation(EVALUATION_SCENARIOS, data.knowledgeDocs, {
       limit,
-      vectorSearch: vectorSearchApprovedDocs,
+      allowedAccessLevels,
+      vectorSearch: (emb, topK, levels) =>
+        vectorSearchApprovedDocs(emb, topK, levels ?? allowedAccessLevels),
     });
     await insertEvaluationRun(report);
 

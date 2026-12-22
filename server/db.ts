@@ -13,7 +13,9 @@ import type {
   EnquiryRecord,
   EvaluationReport,
   FollowUpRecord,
+  KnowledgeAccessLevel,
   KnowledgeDoc,
+  OutboundMessageRecord,
   UserRole,
   WorkflowRunRecord,
 } from '../src/types';
@@ -40,6 +42,7 @@ interface LocalNormalizedStore {
   workflowRuns: WorkflowRunRecord[];
   auditEvents: AuditEvent[];
   evaluationRuns: EvaluationReport[];
+  outboundMessages: OutboundMessageRecord[];
   settings: AppSettings;
   baseline: BaselineMetrics;
 }
@@ -110,6 +113,7 @@ function buildEmptyLocalStore(): LocalNormalizedStore {
     workflowRuns: [],
     auditEvents: [],
     evaluationRuns: [],
+    outboundMessages: [],
     settings: { ...DEFAULT_SETTINGS },
     baseline: { ...DEFAULT_BASELINE },
   };
@@ -145,6 +149,7 @@ function loadLocalStore(): void {
         workflowRuns: Array.isArray(parsed.workflowRuns) ? parsed.workflowRuns : [],
         auditEvents: Array.isArray(parsed.auditEvents) ? parsed.auditEvents : [],
         evaluationRuns: Array.isArray(parsed.evaluationRuns) ? parsed.evaluationRuns : [],
+        outboundMessages: Array.isArray(parsed.outboundMessages) ? parsed.outboundMessages : [],
         settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
         baseline: { ...DEFAULT_BASELINE, ...(parsed.baseline ?? {}) },
       };
@@ -1116,9 +1121,15 @@ export async function upsertKnowledgeDoc(doc: KnowledgeDoc): Promise<void> {
 
 export async function vectorSearchApprovedDocs(
   queryEmbedding: number[],
-  topK = 3
+  topK = 3,
+  allowedAccessLevels: KnowledgeAccessLevel[] = ['public']
 ): Promise<Array<{ doc: KnowledgeDoc; similarity: number }>> {
+  const safeLevels = Array.from(new Set(allowedAccessLevels)).filter(
+    (l): l is KnowledgeAccessLevel =>
+      l === 'public' || l === 'internal' || l === 'founder_only'
+  );
   if (
+    safeLevels.length === 0 ||
     databaseMode !== 'neon_postgres' ||
     !pool ||
     !pgvectorEnabled ||
@@ -1132,10 +1143,12 @@ export async function vectorSearchApprovedDocs(
     const res = await pool.query(
       `SELECT *, (1 - (embedding <=> $1::vector)) AS similarity
        FROM knowledge_docs
-       WHERE approval_status = 'approved' AND embedding IS NOT NULL
+       WHERE approval_status = 'approved'
+         AND embedding IS NOT NULL
+         AND access_level = ANY($3::text[])
        ORDER BY embedding <=> $1::vector
        LIMIT $2`,
-      [vecLiteral, topK]
+      [vecLiteral, topK, safeLevels]
     );
     return res.rows.map((r) => ({
       doc: mapKnowledgeDocRow(r),
@@ -1296,6 +1309,7 @@ export async function purgePartnerData(actorName: string): Promise<void> {
     await pool.query("DELETE FROM knowledge_docs WHERE access_level <> 'public'");
     await pool.query('DELETE FROM clients');
     await pool.query('DELETE FROM audit_events');
+    await pool.query('DELETE FROM outbound_messages');
     await pool.query(
       `UPDATE baseline_metrics SET
          first_response_minutes = NULL,
@@ -1317,6 +1331,7 @@ export async function purgePartnerData(actorName: string): Promise<void> {
     localStore.evaluationRuns = [];
     localStore.knowledgeDocs = localStore.knowledgeDocs.filter((d) => d.accessLevel === 'public');
     localStore.auditEvents = [];
+    localStore.outboundMessages = [];
     localStore.baseline = { ...DEFAULT_BASELINE };
     persistLocalStore();
   }
@@ -1489,4 +1504,210 @@ export async function enforceDataRetention(
     clientsDeleted,
   };
 }
+
+// ============================================================================
+// Durable Outbound Email Outbox & Cross-Instance Scheduler Lock
+// ============================================================================
+
+function mapOutboundRow(row: Record<string, unknown>): OutboundMessageRecord {
+  return {
+    id: String(row.id),
+    idempotencyKey: String(row.idempotency_key),
+    entityType: row.entity_type === 'followup' ? 'followup' : 'enquiry',
+    entityId: String(row.entity_id),
+    recipientEmail: String(row.recipient_email),
+    subject: String(row.subject),
+    bodyText: String(row.body_text),
+    senderName: String(row.sender_name),
+    status: row.status as OutboundMessageRecord['status'],
+    providerId: row.provider_id ? String(row.provider_id) : undefined,
+    error: row.error ? String(row.error) : undefined,
+    attempts: Number(row.attempts ?? 0),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+    acceptedAt: row.accepted_at ? toIso(row.accepted_at) : undefined,
+  };
+}
+
+export async function preparePendingOutbound(input: {
+  idempotencyKey: string;
+  entityType: 'enquiry' | 'followup';
+  entityId: string;
+  recipientEmail: string;
+  subject: string;
+  bodyText: string;
+  senderName: string;
+}): Promise<OutboundMessageRecord> {
+  const nowIso = new Date().toISOString();
+  if (databaseMode === 'neon_postgres' && pool) {
+    const existingRes = await pool.query(
+      'SELECT * FROM outbound_messages WHERE idempotency_key = $1',
+      [input.idempotencyKey]
+    );
+    if (existingRes.rows.length > 0) {
+      const existing = mapOutboundRow(existingRes.rows[0]);
+      if (existing.status === 'accepted_by_provider') {
+        return existing;
+      }
+      const updated = await pool.query(
+        `UPDATE outbound_messages
+         SET status = 'pending',
+             attempts = attempts + 1,
+             subject = $2,
+             body_text = $3,
+             sender_name = $4,
+             error = NULL,
+             updated_at = $5
+         WHERE idempotency_key = $1
+         RETURNING *`,
+        [input.idempotencyKey, input.subject, input.bodyText, input.senderName, nowIso]
+      );
+      return mapOutboundRow(updated.rows[0]);
+    }
+
+    const id = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const inserted = await pool.query(
+      `INSERT INTO outbound_messages (
+         id, idempotency_key, entity_type, entity_id, recipient_email,
+         subject, body_text, sender_name, status, attempts, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',1,$9,$9)
+       ON CONFLICT (idempotency_key) DO UPDATE SET
+         status = CASE
+           WHEN outbound_messages.status = 'accepted_by_provider' THEN 'accepted_by_provider'
+           ELSE 'pending'
+         END,
+         attempts = CASE
+           WHEN outbound_messages.status = 'accepted_by_provider' THEN outbound_messages.attempts
+           ELSE outbound_messages.attempts + 1
+         END,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        id,
+        input.idempotencyKey,
+        input.entityType,
+        input.entityId,
+        input.recipientEmail.toLowerCase(),
+        input.subject,
+        input.bodyText,
+        input.senderName,
+        nowIso,
+      ]
+    );
+    return mapOutboundRow(inserted.rows[0]);
+  }
+
+  const existing = localStore.outboundMessages.find(
+    (m) => m.idempotencyKey === input.idempotencyKey
+  );
+  if (existing) {
+    if (existing.status === 'accepted_by_provider') return existing;
+    existing.status = 'pending';
+    existing.attempts += 1;
+    existing.subject = input.subject;
+    existing.bodyText = input.bodyText;
+    existing.senderName = input.senderName;
+    existing.error = undefined;
+    existing.updatedAt = nowIso;
+    persistLocalStore();
+    return existing;
+  }
+
+  const created: OutboundMessageRecord = {
+    id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    idempotencyKey: input.idempotencyKey,
+    entityType: input.entityType,
+    entityId: input.entityId,
+    recipientEmail: input.recipientEmail.toLowerCase(),
+    subject: input.subject,
+    bodyText: input.bodyText,
+    senderName: input.senderName,
+    status: 'pending',
+    attempts: 1,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  localStore.outboundMessages.unshift(created);
+  persistLocalStore();
+  return created;
+}
+
+export async function finalizeOutboundResult(
+  idempotencyKey: string,
+  outcome:
+    | { status: 'accepted_by_provider'; providerId: string; acceptedAt: string }
+    | { status: 'not_configured' | 'failed'; error: string }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  if (databaseMode === 'neon_postgres' && pool) {
+    if (outcome.status === 'accepted_by_provider') {
+      await pool.query(
+        `UPDATE outbound_messages
+         SET status = 'accepted_by_provider',
+             provider_id = $2,
+             error = NULL,
+             accepted_at = $3,
+             updated_at = $4
+         WHERE idempotency_key = $1`,
+        [idempotencyKey, outcome.providerId, outcome.acceptedAt, nowIso]
+      );
+    } else {
+      await pool.query(
+        `UPDATE outbound_messages
+         SET status = $2,
+             error = $3,
+             updated_at = $4
+         WHERE idempotency_key = $1`,
+        [idempotencyKey, outcome.status, outcome.error, nowIso]
+      );
+    }
+    return;
+  }
+
+  const record = localStore.outboundMessages.find((m) => m.idempotencyKey === idempotencyKey);
+  if (!record) return;
+  record.status = outcome.status;
+  record.updatedAt = nowIso;
+  if (outcome.status === 'accepted_by_provider') {
+    record.providerId = outcome.providerId;
+    record.acceptedAt = outcome.acceptedAt;
+    record.error = undefined;
+  } else {
+    record.error = outcome.error;
+  }
+  persistLocalStore();
+}
+
+const SCHEDULER_ADVISORY_LOCK_ID = 842910442;
+
+export async function tryRunWithSchedulerLock<T>(
+  fn: () => Promise<T>
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  if (databaseMode !== 'neon_postgres' || !pool) {
+    return { acquired: true, value: await fn() };
+  }
+
+  const client = await pool.connect();
+  let acquired = false;
+  try {
+    const res = await client.query<{ locked: boolean }>(
+      'SELECT pg_try_advisory_lock($1) AS locked',
+      [SCHEDULER_ADVISORY_LOCK_ID]
+    );
+    acquired = Boolean(res.rows[0]?.locked);
+    if (!acquired) {
+      return { acquired: false };
+    }
+    const value = await fn();
+    return { acquired: true, value };
+  } finally {
+    if (acquired) {
+      await client
+        .query('SELECT pg_advisory_unlock($1)', [SCHEDULER_ADVISORY_LOCK_ID])
+        .catch(() => {});
+    }
+    client.release();
+  }
+}
+
 

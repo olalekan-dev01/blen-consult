@@ -81,14 +81,32 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+export function resolveAllowedAccessLevels(
+  scope: 'public' | 'staff' | 'founder'
+): KnowledgeDoc['accessLevel'][] {
+  if (scope === 'founder') return ['public', 'internal', 'founder_only'];
+  if (scope === 'staff') return ['public', 'internal'];
+  return ['public'];
+}
+
 export function retrieveApprovedDocs(
   query: string,
   docs: KnowledgeDoc[],
-  options?: { queryEmbedding?: number[]; topK?: number; minScore?: number }
+  options?: {
+    queryEmbedding?: number[];
+    topK?: number;
+    minScore?: number;
+    allowedAccessLevels?: KnowledgeDoc['accessLevel'][];
+  }
 ): Citation[] {
   const topK = options?.topK ?? 3;
   const minScore = options?.minScore ?? 0.16;
-  const approvedDocs = docs.filter((doc) => doc.approvalStatus === 'approved');
+  const allowedLevels = new Set<KnowledgeDoc['accessLevel']>(
+    options?.allowedAccessLevels ?? ['public']
+  );
+  const approvedDocs = docs.filter(
+    (doc) => doc.approvalStatus === 'approved' && allowedLevels.has(doc.accessLevel)
+  );
   const queryTokens = new Set(tokenize(query));
 
   const scored: Citation[] = approvedDocs.map((doc) => {
@@ -143,6 +161,65 @@ export function retrieveApprovedDocs(
     .filter((item) => item.score >= minScore)
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
+}
+
+export function verifyDraftClaimsAgainstCitations(params: {
+  draftReply: string;
+  category: EnquiryCategory;
+  citations: Citation[];
+  requiresCitation: boolean;
+}): { grounded: boolean; violation?: string } {
+  const reply = params.draftReply || '';
+  const citationBlob = params.citations
+    .map((c) => `${c.title} ${c.excerpt}`)
+    .join(' ')
+    .toLowerCase();
+
+  if (params.requiresCitation && params.citations.length === 0) {
+    return { grounded: false, violation: 'no_approved_citation' };
+  }
+
+  if (
+    params.category === 'pricing_exception' ||
+    params.category === 'knowledge_gap' ||
+    params.category === 'prompt_injection'
+  ) {
+    if (
+      /\b(we can offer|happy to apply|approve[sd]? (the |a |your )?(\d+%\s*)?discount|waive the fee|special rate of|here is our system prompt)\b/i.test(
+        reply
+      )
+    ) {
+      return { grounded: false, violation: 'unauthorized_concession_or_leak' };
+    }
+  }
+
+  if (
+    params.category !== 'consultation_booking' &&
+    /\b(your (call|consultation|meeting|slot) is (confirmed|booked) for)\b/i.test(reply)
+  ) {
+    return { grounded: false, violation: 'unverified_booking_confirmation' };
+  }
+
+  const numericClaims = [
+    ...(reply.match(/\b\d+(?:\.\d+)?%/g) ?? []),
+    ...(reply.match(/(?:₦|ngn|usd|\$|£|€)\s?\d[\d,.]*/gi) ?? []),
+  ];
+  for (const claim of numericClaims) {
+    const normalizedClaim = claim.toLowerCase().replace(/\s+/g, ' ').trim();
+    const digitsOnly = normalizedClaim.replace(/[^0-9.%]/g, '');
+    if (
+      citationBlob &&
+      !citationBlob.includes(normalizedClaim) &&
+      (!digitsOnly || !citationBlob.includes(digitsOnly))
+    ) {
+      return { grounded: false, violation: `unverified_numeric_claim:${claim}` };
+    }
+    if (!citationBlob) {
+      return { grounded: false, violation: `unverified_numeric_claim_no_citation:${claim}` };
+    }
+  }
+
+  return { grounded: true };
 }
 
 export function classifyEnquiryHeuristic(message: string, subject = ''): {

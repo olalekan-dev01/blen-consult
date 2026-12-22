@@ -7,6 +7,7 @@ import type {
   EnquiryCategory,
   EnquiryChannel,
   EnquiryRecord,
+  KnowledgeAccessLevel,
   KnowledgeDoc,
   PriorityLevel,
   WorkflowNodeStep,
@@ -36,10 +37,12 @@ export interface RunEnquiryGraphInput {
   existingEnquiries: EnquiryRecord[];
   existingConsultations: ConsultationRecord[];
   knowledgeDocs: KnowledgeDoc[];
+  allowedAccessLevels?: KnowledgeAccessLevel[];
   settings: AppSettings;
   vectorSearch?: (
     queryEmbedding: number[],
-    topK: number
+    topK: number,
+    allowedAccessLevels: KnowledgeAccessLevel[]
   ) => Promise<Array<{ doc: KnowledgeDoc; similarity: number }>>;
 }
 
@@ -119,18 +122,31 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
       };
     })
 
-    // STEP 2 — Approved-only RAG retrieval (prefers native PostgreSQL pgvector cosine search)
+    // STEP 2 — Approved-only & access-scoped RAG retrieval (fail-closed: defaults to 'public' only)
     .addNode('retrieveApprovedKnowledge', async (state) => {
       const start = Date.now();
       const query = `${state.input.subject} ${state.input.message}`;
+      const allowedAccessLevels: KnowledgeAccessLevel[] =
+        state.input.allowedAccessLevels && state.input.allowedAccessLevels.length > 0
+          ? state.input.allowedAccessLevels
+          : ['public'];
+      const allowedSet = new Set(allowedAccessLevels);
+      const scopedDocs = state.input.knowledgeDocs.filter(
+        (d) => d.approvalStatus === 'approved' && allowedSet.has(d.accessLevel)
+      );
       const queryEmbedding = await generateTextEmbedding(query);
 
       let citations: Citation[] = [];
       let retrievalSource = 'in-memory lexical/cosine fallback';
 
       if (queryEmbedding && state.input.vectorSearch) {
-        const pgHits = await state.input.vectorSearch(queryEmbedding, 3);
-        const filtered = pgHits.filter((hit) => hit.similarity >= 0.35);
+        const pgHits = await state.input.vectorSearch(queryEmbedding, 3, allowedAccessLevels);
+        const filtered = pgHits.filter(
+          (hit) =>
+            hit.similarity >= 0.35 &&
+            hit.doc.approvalStatus === 'approved' &&
+            allowedSet.has(hit.doc.accessLevel)
+        );
         if (filtered.length > 0) {
           citations = filtered.map((hit) => ({
             docId: hit.doc.id,
@@ -145,9 +161,10 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
       }
 
       if (citations.length === 0) {
-        citations = retrieveApprovedDocs(query, state.input.knowledgeDocs, {
+        citations = retrieveApprovedDocs(query, scopedDocs, {
           queryEmbedding: queryEmbedding ?? undefined,
           topK: 3,
+          allowedAccessLevels,
         });
       }
 
@@ -160,8 +177,8 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
             type: 'ai',
             summary:
               citations.length > 0
-                ? `Retrieved ${citations.length} approved doc(s) via ${retrievalSource} (top: ${citations[0].title} v${citations[0].version})`
-                : `No approved knowledge document met threshold (${retrievalSource})`,
+                ? `Retrieved ${citations.length} approved doc(s) via ${retrievalSource} [scope: ${allowedAccessLevels.join(',')}]`
+                : `No approved knowledge document met threshold (${retrievalSource}) [scope: ${allowedAccessLevels.join(',')}]`,
             durationMs: Math.max(8, Date.now() - start),
             outcome: citations.length > 0 ? 'ok' : 'flagged',
           },

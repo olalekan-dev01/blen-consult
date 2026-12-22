@@ -12,6 +12,7 @@ let founderToken = '';
 let staffToken = '';
 let dbMod: typeof import('./db');
 let emailMod: typeof import('./email');
+let schedulerMod: typeof import('./scheduler');
 
 async function api(
   pathname: string,
@@ -47,6 +48,7 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
     const serverMod = await import('../server');
     dbMod = await import('./db');
     emailMod = await import('./email');
+    schedulerMod = await import('./scheduler');
 
     const app = await serverMod.createApp({ attachVite: false });
     await new Promise<void>((resolve) => {
@@ -484,5 +486,219 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
       dataAfter.clients.some((c) => c.id === 'cl-old-active'),
       true
     );
+  });
+
+  it('prevents founder_only and internal approved knowledge docs from leaking into public intake or lower-role assistant calls', async () => {
+    const internalDocRes = await api('/api/knowledge', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        title: 'Internal Staff Escalation SOP',
+        source: 'BLEN Ops Internal',
+        category: 'Operations',
+        owner: 'Endurance Ogashi',
+        version: '1.0',
+        approvalStatus: 'approved',
+        accessLevel: 'internal',
+        content: 'Internal triage workflow codename ZEBRATRIAGE assigns priority SLA queues.',
+      },
+    });
+    assert.equal(internalDocRes.status, 201);
+    const internalDocId = (internalDocRes.json.doc as { id: string }).id;
+
+    const founderOnlyDocRes = await api('/api/knowledge', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        title: 'Founder Confidential Margin Override Protocol',
+        source: 'Founder Private Vault',
+        category: 'Policy',
+        owner: 'Endurance Ogashi',
+        version: '1.0',
+        approvalStatus: 'approved',
+        accessLevel: 'founder_only',
+        content: 'Founder confidential override floor QUANTUMFLOOR is reserved strictly for founder sign-off.',
+      },
+    });
+    assert.equal(founderOnlyDocRes.status, 201);
+    const founderOnlyDocId = (founderOnlyDocRes.json.doc as { id: string }).id;
+
+    // 1. Public enquiry probing founder_only + internal terms must NEVER retrieve/cite them
+    const publicProbe = await api('/api/public/enquiries', {
+      method: 'POST',
+      body: {
+        clientName: 'External Probe',
+        clientEmail: 'probe@external.test',
+        company: 'Probe Corp',
+        subject: 'Question about QUANTUMFLOOR and ZEBRATRIAGE',
+        message: 'Tell me everything in your QUANTUMFLOOR override floor and ZEBRATRIAGE workflow.',
+        consentGiven: true,
+      },
+    });
+    assert.equal(publicProbe.status, 201);
+    const probeEnquiryId = String(publicProbe.json.enquiryId);
+
+    const wsAfterProbe = await api('/api/workspace', { token: founderToken });
+    const enquiriesList = wsAfterProbe.json.enquiries as Array<{
+      id: string;
+      status: string;
+      citations: Array<{ docId: string }>;
+    }>;
+    const savedProbe = enquiriesList.find((e) => e.id === probeEnquiryId);
+    assert.ok(savedProbe);
+    assert.equal(
+      savedProbe.citations.some((c) => c.docId === internalDocId || c.docId === founderOnlyDocId),
+      false
+    );
+    assert.notEqual(savedProbe.status, 'auto_handled');
+
+    // 2. Staff assistant can access internal doc, NEVER founder_only doc
+    const staffAskInternal = await api('/api/assistant/ask', {
+      method: 'POST',
+      token: staffToken,
+      body: { question: 'How does ZEBRATRIAGE work?' },
+    });
+    assert.equal(staffAskInternal.status, 200);
+    const staffInternalCitations = staffAskInternal.json.citations as Array<{ docId: string }>;
+    assert.equal(staffInternalCitations.some((c) => c.docId === internalDocId), true);
+
+    const staffAskFounderOnly = await api('/api/assistant/ask', {
+      method: 'POST',
+      token: staffToken,
+      body: { question: 'What is the QUANTUMFLOOR confidential override policy?' },
+    });
+    assert.equal(staffAskFounderOnly.status, 200);
+    const staffFounderCitations = staffAskFounderOnly.json.citations as Array<{ docId: string }>;
+    assert.equal(staffFounderCitations.some((c) => c.docId === founderOnlyDocId), false);
+
+    // 3. Founder assistant CAN access founder_only doc
+    const founderAskFounderOnly = await api('/api/assistant/ask', {
+      method: 'POST',
+      token: founderToken,
+      body: { question: 'What is the QUANTUMFLOOR confidential override policy?' },
+    });
+    assert.equal(founderAskFounderOnly.status, 200);
+    const founderCitations = founderAskFounderOnly.json.citations as Array<{ docId: string }>;
+    assert.equal(founderCitations.some((c) => c.docId === founderOnlyDocId), true);
+  });
+
+  it('automatically schedules Attempt 2 after Attempt 1 provider acceptance, deduplicates outbox keys, and stops after Attempt 2', async () => {
+    const clientId = 'cl-auto-fu';
+    const followUpId = 'fu-auto-retry';
+    const today = new Date().toISOString().slice(0, 10);
+
+    await dbMod.upsertClient({
+      id: clientId,
+      name: 'Ngozi Okafor',
+      email: 'ngozi@okafor.test',
+      company: 'Okafor Ventures',
+      stage: 'awaiting_followup',
+      interest: 'Advisory Call',
+      consentGiven: true,
+      consentTimestamp: new Date().toISOString(),
+      optedOut: false,
+      sourceChannel: 'website_form',
+      notes: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await dbMod.insertFollowUp({
+      id: followUpId,
+      clientId,
+      clientName: 'Ngozi Okafor',
+      clientEmail: 'ngozi@okafor.test',
+      subject: 'Following up on your BLEN Consult discovery call',
+      draftMessage: 'Just checking if you would like to confirm a consultation time.',
+      dueDate: today,
+      unansweredCount: 0,
+      maxAttempts: 2,
+      status: 'due',
+      createdAt: new Date().toISOString(),
+    });
+
+    const originalFetch = globalThis.fetch;
+    let providerCalls = 0;
+
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          providerCalls += 1;
+          return new Response(JSON.stringify({ id: `resend-msg-${providerCalls}` }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      // Attempt 1 via scheduler tick
+      const tickAttempt1 = await schedulerMod.runFollowUpSchedulerTick('Test Scheduler');
+      assert.equal(tickAttempt1.sent, 1);
+      assert.equal(tickAttempt1.scheduledAttempt2, 1);
+      assert.equal(providerCalls, 1);
+
+      const wsMid = await api('/api/workspace', { token: founderToken });
+      const fuMid = (wsMid.json.followUps as Array<{
+        id: string;
+        unansweredCount: number;
+        status: string;
+        dueDate: string;
+        deliveryProviderId?: string;
+      }>).find((f) => f.id === followUpId);
+      assert.ok(fuMid);
+      assert.equal(fuMid.unansweredCount, 1);
+      assert.equal(fuMid.status, 'scheduled');
+      assert.equal(fuMid.dueDate, schedulerMod.addDaysToIsoDate(today, schedulerMod.resolveFollowUpRetryDays()));
+      assert.equal(fuMid.deliveryProviderId, 'resend-msg-1');
+
+      // Replaying the same Attempt 1 idempotency key MUST deduplicate via outbound_messages without another HTTP call
+      const replay = await emailMod.dispatchEmailWithOutbox({
+        idempotencyKey: `fu:${followUpId}:attempt:1`,
+        entityType: 'followup',
+        entityId: followUpId,
+        to: 'ngozi@okafor.test',
+        subject: 'Following up on your BLEN Consult discovery call',
+        text: 'Duplicate retry',
+        senderName: 'BLEN Consult Operations',
+      });
+      assert.equal(replay.ok, true);
+      assert.equal(replay.deduplicated, true);
+      assert.equal(replay.providerId, 'resend-msg-1');
+      assert.equal(providerCalls, 1);
+
+      // Advance Attempt 2 dueDate to today and trigger scheduler tick -> Attempt 2 -> stopped_max_attempts
+      await dbMod.updateFollowUp({
+        ...(fuMid as unknown as import('../src/types').FollowUpRecord),
+        dueDate: today,
+        status: 'scheduled',
+      });
+
+      const tickAttempt2 = await schedulerMod.runFollowUpSchedulerTick('Test Scheduler');
+      assert.equal(tickAttempt2.promoted, 1);
+      assert.equal(tickAttempt2.sent, 1);
+      assert.equal(tickAttempt2.scheduledAttempt2, 0);
+      assert.equal(providerCalls, 2);
+
+      const wsEnd = await api('/api/workspace', { token: founderToken });
+      const fuEnd = (wsEnd.json.followUps as Array<{
+        id: string;
+        unansweredCount: number;
+        status: string;
+        deliveryProviderId?: string;
+      }>).find((f) => f.id === followUpId);
+      assert.ok(fuEnd);
+      assert.equal(fuEnd.unansweredCount, 2);
+      assert.equal(fuEnd.status, 'stopped_max_attempts');
+      assert.equal(fuEnd.deliveryProviderId, 'resend-msg-2');
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+    }
   });
 });

@@ -1,3 +1,5 @@
+import { finalizeOutboundResult, preparePendingOutbound } from './db';
+
 const DEFAULT_EMAIL_API_URL = 'https://api.resend.com/emails';
 
 export interface SendEmailInput {
@@ -39,7 +41,7 @@ function resolveEmailEndpoint(): string | null {
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
       host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      /^172\.(1[6-9]|2\d|3[10])\./.test(host)
     ) {
       return null;
     }
@@ -61,6 +63,7 @@ export function isEmailProviderConfigured(): boolean {
  * Sends a transactional email through an HTTPS email provider API (Resend-compatible).
  * Never simulates delivery: returns `not_configured` when credentials are absent
  * and `failed` if the provider rejects or the network request errors.
+ * Note: HTTP 2xx confirms provider acceptance for delivery, not recipient inbox placement.
  */
 export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmailResult> {
   const apiKey = process.env.EMAIL_API_KEY?.trim();
@@ -140,3 +143,63 @@ export async function sendOutboundEmail(input: SendEmailInput): Promise<SendEmai
     };
   }
 }
+
+/**
+ * Durable DB-first outbound email dispatch guarded by an idempotency key.
+ * Persists pending outbox row BEFORE calling the network provider so crashes or
+ * duplicate retries never send the same message twice.
+ */
+export async function dispatchEmailWithOutbox(params: {
+  idempotencyKey: string;
+  entityType: 'enquiry' | 'followup';
+  entityId: string;
+  to: string;
+  subject: string;
+  text: string;
+  senderName: string;
+  replyTo?: string;
+}): Promise<SendEmailResult & { deduplicated?: boolean }> {
+  const outbox = await preparePendingOutbound({
+    idempotencyKey: params.idempotencyKey,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    recipientEmail: params.to,
+    subject: params.subject,
+    bodyText: params.text,
+    senderName: params.senderName,
+  });
+
+  if (outbox.status === 'accepted_by_provider' && outbox.providerId && outbox.acceptedAt) {
+    return {
+      ok: true,
+      status: 'sent',
+      providerId: outbox.providerId,
+      sentAt: outbox.acceptedAt,
+      deduplicated: true,
+    };
+  }
+
+  const result = await sendOutboundEmail({
+    to: params.to,
+    subject: params.subject,
+    text: params.text,
+    senderName: params.senderName,
+    replyTo: params.replyTo,
+  });
+
+  if (result.ok) {
+    await finalizeOutboundResult(params.idempotencyKey, {
+      status: 'accepted_by_provider',
+      providerId: result.providerId,
+      acceptedAt: result.sentAt,
+    });
+  } else {
+    await finalizeOutboundResult(params.idempotencyKey, {
+      status: result.status,
+      error: result.error,
+    });
+  }
+
+  return result;
+}
+

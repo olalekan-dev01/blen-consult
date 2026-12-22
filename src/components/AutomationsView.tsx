@@ -18,12 +18,12 @@ interface AutomationsViewProps {
 
 const FLOW_NODES = [
   { step: 'Node 1', name: 'ingestAndGuard', title: 'Enquiry arrives & safety guard', layer: 'LangGraph · Deterministic', desc: 'Captures web form / email, checks NDPA consent, detects prompt injection, opt-out keywords, and duplicates.' },
-  { step: 'Node 2', name: 'retrieveApprovedKnowledge', title: 'Approved RAG retrieval', layer: 'LangGraph · AI', desc: 'Searches ONLY documents where approval_status = approved using native pgvector cosine search when available, with lexical fallback.' },
+  { step: 'Node 2', name: 'retrieveApprovedKnowledge', title: 'Approved RAG retrieval', layer: 'LangGraph · AI', desc: 'Searches ONLY approved documents permitted for the request scope (public only for public forms) using native pgvector cosine search with lexical fallback.' },
   { step: 'Node 3', name: 'classifyAndDraft', title: 'Classify & draft grounded reply', layer: 'LangGraph · AI', desc: 'Extracts need, urgency, preferred time, missing details; drafts reply with explicit AI disclosure.' },
   { step: 'Node 4', name: 'checkCalendarAndSchedule', title: 'Live calendar check', layer: 'LangGraph · Deterministic', desc: 'Verifies real open slots in PostgreSQL before proposing bookings — AI never invents availability.' },
   { step: 'Node 5', name: 'routeByAutonomyDial', title: 'Autonomy Dial human gate', layer: 'Human Gate', desc: 'Enforces Draft Only / Balanced / High Autonomy. Pricing exceptions, complaints, gaps & injections always route to founder.' },
-  { step: 'Service A', name: 'followUpScheduler', title: 'Follow-up stop rules & dispatch', layer: 'External Service', desc: 'Guarded background worker promotes scheduled items due, enforces 2-message / opt-out / reply / booking stop rules, and dispatches via HTTPS email provider.' },
-  { step: 'Service B', name: 'persistAndAudit', title: 'CRM & dashboard audit trail', layer: 'External Service', desc: 'Persists structured records to PostgreSQL and records immutable audit trail visible on dashboard.' },
+  { step: 'Service A', name: 'followUpScheduler', title: 'Follow-up stop rules & outbox dispatch', layer: 'External Service', desc: 'Guarded worker enforces 2-attempt automatic scheduling, reply/booking/opt-out stops, and idempotent outbox dispatch via HTTPS email provider.' },
+  { step: 'Service B', name: 'persistAndAudit', title: 'CRM & dashboard audit trail', layer: 'External Service', desc: 'Persists structured records to PostgreSQL before outbound dispatch and records immutable audit trail.' },
 ];
 
 export function AutomationsView({
@@ -212,7 +212,7 @@ export function AutomationsView({
                   Layer 1 · Live Gemini model evaluation
                 </h2>
                 <p className="text-[12.5px] text-slate-500 mt-0.5">
-                  Runs real Gemini classification &amp; structured extraction across 12 stratified scenarios, recording model, prompt version, retrieved citations, and latency.
+                  Runs real Gemini classification &amp; structured extraction across 12 stratified scenarios, recording model, prompt version, retrieved citations, claim-grounding checks, and latency.
                 </p>
               </div>
               {isFounder && (
