@@ -22,8 +22,10 @@ cp .env.example .env
 | `GEMINI_API_KEY` | Server-side Gemini API key (`gemini-helium` & `gemini-embedding-2`) | Required for live AI & embeddings |
 | `APP_URL` | Public deployment URL | Optional |
 | `DATA_RETENTION_DAYS` | Default retention period in days (default `365`) | Optional |
-| `EMAIL_FROM_ADDRESS` / `EMAIL_API_KEY` | External transactional email integration | Optional |
-| `CALENDAR_PROVIDER_URL` | External calendar provider endpoint | Optional |
+| `SETUP_TOKEN` | Optional one-time bootstrap secret guarding `POST /api/auth/setup` | Optional |
+| `EMAIL_FROM_ADDRESS` / `EMAIL_API_KEY` | Transactional outbound email (Resend-compatible HTTPS API; both required to send) | Optional |
+| `EMAIL_API_URL` | Override HTTPS email provider endpoint (defaults to `https://api.resend.com/emails`) | Optional |
+| `CALENDAR_PROVIDER_URL` | Reserved for future external calendar sync (currently internal PostgreSQL scheduling only) | Reserved |
 | `PORT` | HTTP listen port (default `3000`) | Optional |
 
 > If `DATABASE_URL` is omitted locally, the server starts cleanly with an **empty** local JSON fallback store (`.data/blen-normalized.json`) — zero mock data is seeded.
@@ -36,21 +38,23 @@ npm run dev
 ```
 
 On boot, `initDatabase()` automatically:
-1. Connects to Neon PostgreSQL via `DATABASE_URL`.
+1. Connects to Neon PostgreSQL via `DATABASE_URL` (strict TLS verification for remote hosts).
 2. Runs `CREATE EXTENSION IF NOT EXISTS vector`.
-3. Creates all **12 normalized relational tables** (`users`, `sessions`, `clients`, `enquiries`, `consultations` + partial unique slot index, `follow_ups`, `knowledge_docs` + `vector(768)` column, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, `baseline_metrics`) idempotently.
+3. Runs versioned transactional migrations (`server/migrations.ts`) tracked in `schema_migrations`, bootstrapping all **12 normalized relational tables** (`users`, `sessions`, `clients`, `enquiries`, `consultations` + partial unique slot index, `follow_ups`, `knowledge_docs` + `vector(768)` column, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, `baseline_metrics`).
 4. Inserts only neutral configuration defaults (`app_settings` row `1` and empty `baseline_metrics` row `1`).
-5. Cleans up expired rows in `sessions`.
+5. Cleans up expired rows in `sessions` and starts the guarded background scheduler (`server/scheduler.ts`), which also runs NDPA retention expiry sweeps (`enforceDataRetention`).
 
-Open `http://localhost:3000`. On first run, complete the **Founder / Admin Setup** form (this locks permanently once 1+ account exists).
+Open `http://localhost:3000` (routes directly to `/login` when signed out, `/dashboard` and `/dashboard/*` when signed in, or `/enquire` for public prospect intake). On first run, complete the **Founder / Admin Setup** form (this locks permanently once 1+ account exists).
 
 ## 4. Verification Commands
 
 ```bash
-npm run test    # Deterministic domain, RAG filter & stop-rule unit tests (node:test)
+npm run test    # Unit tests (src/lib/domain.test.ts) + isolated server integration suite (server/integration.test.ts)
 npm run lint    # Strict TypeScript check (tsc --noEmit)
 npm run build   # Builds Vite SPA into dist/ and bundles Express server into server.js
 ```
+
+Continuous integration runs automatically on `push` / `pull_request` to `main` via `.github/workflows/ci.yml`.
 
 ## 5. Production Build & Start
 
@@ -72,6 +76,12 @@ Expected response when Neon and Gemini are configured:
   "ok": true,
   "databaseMode": "neon_postgres",
   "pgvectorEnabled": true,
+  "appliedMigrations": [
+    "001_initial_schema",
+    "002_outbound_email_tracking",
+    "003_evaluation_modes",
+    "004_pgvector_knowledge_embeddings"
+  ],
   "geminiConfigured": true,
   "workflowEngine": "langgraph_ready",
   "needsSetup": true

@@ -1,6 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import type { Citation, EnquiryCategory, PriorityLevel } from '../src/types';
 
+export const CLASSIFY_MODEL = 'gemini-helium';
+export const PROMPT_VERSION = 'v1.0';
+
 let sharedClient: GoogleGenAI | null = null;
 
 export function isGeminiConfigured(): boolean {

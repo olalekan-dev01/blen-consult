@@ -507,7 +507,10 @@ export function computeDashboardMetrics(params: {
     eligibleCasesCount > 0 ? Math.round((autoHandledCount / eligibleCasesCount) * 100) : null;
 
   const pendingDecisions = nonDuplicate.filter(
-    (e) => e.status === 'needs_review' || e.status === 'escalated'
+    (e) =>
+      e.status === 'needs_review' ||
+      e.status === 'escalated' ||
+      e.status === 'delivery_failed'
   );
   const highPriorityDecisionCount = pendingDecisions.filter((e) => e.urgency === 'high').length;
 

@@ -29,7 +29,9 @@ Every scenario is seeded in the live app under **Automations → 60-Enquiry Eval
 ## 3. Decoupled Zero-Mock Evaluation Harness
 
 - **Location:** `server/eval-scenarios.ts` (strictly isolated from operational database tables per Proposal Section 11.2)
-- **Live Behaviour:** Clicking **Automations → Run 60-enquiry benchmark** evaluates all 60 scenarios against the **live `knowledge_docs` table** (`approval_status = 'approved'`).
+- **Live Behaviour (Two Separate Layers — Never Blended):**
+  - **Layer 1 (`POST /api/evaluations/run-live`, Founder-only):** Calls the **live Gemini model** (`gemini-helium`, prompt `v1.0`) across a stratified sample (default 12 cases, configurable 1–20) using native `pgvector` retrieval when available, logging model ID, prompt version, retrieved document titles, latency (`ms`), and any API errors.
+  - **Layer 2 (`POST /api/evaluations/run`):** Executes the **deterministic** 60-scenario rules benchmark (`modelUsed: 'deterministic-rules'`) against the live `knowledge_docs` table (`approval_status = 'approved'`).
   - When **0 approved BLEN documents** are loaded yet, the harness honestly reports **0% grounded answer rate** until official BLEN documents are uploaded and approved in the Knowledge Base.
   - Earlier pre-cleanup reference run (21 Dec 2026, using prototype reference docs prior to Zero-Mock removal) verified classifier & rule logic at **98.3% classification**, **100.0% booking/opt-out correctness**, and **100.0% escalation accuracy**.
 

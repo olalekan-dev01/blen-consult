@@ -14,10 +14,12 @@ import {
 import {
   addAuditEvent,
   countUsers,
+  createInitialFounder,
   createSession,
   createUser,
   deleteSession,
   deleteUserById,
+  enforceDataRetention,
   findUserByEmail,
   getDatabaseStatus,
   getUserBySessionHash,
@@ -40,14 +42,20 @@ import {
   upsertKnowledgeDoc,
   vectorSearchApprovedDocs,
 } from './server/db';
+import { isEmailProviderConfigured, sendOutboundEmail } from './server/email';
 import { EVALUATION_SCENARIOS } from './server/eval-scenarios';
-import { runSixtyEnquiryEvaluation } from './server/evaluator';
+import { runLiveGeminiEvaluation, runSixtyEnquiryEvaluation } from './server/evaluator';
 import {
   answerAssistantWithGemini,
   generateTextEmbedding,
   isGeminiConfigured,
 } from './server/gemini';
 import { runEnquiryWorkflow } from './server/graph';
+import {
+  getSchedulerStatus,
+  runFollowUpSchedulerTick,
+  startBackgroundScheduler,
+} from './server/scheduler';
 import {
   computeDashboardMetrics,
   evaluateFollowUpRule,
@@ -217,17 +225,19 @@ async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePa
     auditEvents: data.auditEvents,
     evalScenarios: EVALUATION_SCENARIOS,
     latestEvaluation: data.latestEvaluation,
+    latestLiveEvaluation: data.latestLiveEvaluation,
     baseline: data.baseline,
     settings: data.settings,
     health: {
       databaseMode: dbStatus.databaseMode,
       pgvectorEnabled: dbStatus.pgvectorEnabled,
       geminiConfigured: isGeminiConfigured(),
-      emailConfigured: Boolean(process.env.EMAIL_API_KEY?.trim()),
-      calendarMode: process.env.CALENDAR_PROVIDER_URL?.trim() ? 'external_connected' : 'internal_live',
+      emailConfigured: isEmailProviderConfigured(),
+      calendarMode: 'internal_live',
       approvedDocsCount,
       totalDocsCount: data.knowledgeDocs.length,
       workflowEngine: 'langgraph_ready',
+      scheduler: getSchedulerStatus(),
     },
     metrics,
   };
@@ -245,7 +255,38 @@ async function handleEnquirySubmission(
     existingConsultations: data.consultations,
     knowledgeDocs: data.knowledgeDocs,
     settings: data.settings,
+    vectorSearch: vectorSearchApprovedDocs,
   });
+
+  // For auto-handled enquiries, only record finalReply / firstResponseAt / resolvedAt
+  // after an actual outbound email has been accepted by the provider.
+  if (
+    result.enquiry.status === 'auto_handled' &&
+    !result.isDuplicate &&
+    !result.optedOutClientId
+  ) {
+    const emailResult = await sendOutboundEmail({
+      to: result.enquiry.clientEmail,
+      subject: `Re: ${result.enquiry.subject}`,
+      text: result.enquiry.draftReply,
+      senderName: data.settings.emailSenderName,
+    });
+    if (emailResult.ok) {
+      result.enquiry.finalReply = result.enquiry.draftReply;
+      result.enquiry.firstResponseAt = emailResult.sentAt;
+      result.enquiry.resolvedAt = emailResult.sentAt;
+      result.enquiry.deliveryProviderId = emailResult.providerId;
+      result.enquiry.deliveryError = undefined;
+    } else if (emailResult.status === 'not_configured') {
+      result.enquiry.status = 'approved_queued';
+      result.enquiry.finalReply = result.enquiry.draftReply;
+      result.enquiry.deliveryError = emailResult.error;
+    } else {
+      result.enquiry.status = 'delivery_failed';
+      result.enquiry.finalReply = result.enquiry.draftReply;
+      result.enquiry.deliveryError = emailResult.error;
+    }
+  }
 
   await upsertClient(result.client);
   await insertEnquiry(result.enquiry);
@@ -259,7 +300,7 @@ async function handleEnquirySubmission(
     );
   } else if (
     result.enquiry.category === 'consultation_booking' &&
-    result.enquiry.status === 'auto_handled'
+    (result.enquiry.status === 'auto_handled' || result.enquiry.status === 'approved_queued')
   ) {
     await insertFollowUp({
       id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -288,7 +329,7 @@ async function handleEnquirySubmission(
   return result;
 }
 
-async function startServer() {
+export async function createApp(options: { attachVite?: boolean } = {}) {
   await initDatabase();
 
   const app = express();
@@ -309,6 +350,7 @@ async function startServer() {
       ok: true,
       databaseMode: dbStatus.databaseMode,
       pgvectorEnabled: dbStatus.pgvectorEnabled,
+      appliedMigrations: dbStatus.appliedMigrations,
       geminiConfigured: isGeminiConfigured(),
       workflowEngine: 'langgraph_ready',
       needsSetup: userCount === 0,
@@ -334,31 +376,68 @@ async function startServer() {
     }
   });
 
-  // First-run Founder claim/setup (permanently locked once 1+ user exists)
+  // Lightweight per-IP sliding-window rate limiter helper with periodic cleanup
+  const rateLimitBuckets = new Map<string, number[]>();
+  function isRateLimited(bucket: string, ip: string, maxRequests: number, windowMs: number): boolean {
+    const key = `${bucket}:${ip}`;
+    const now = Date.now();
+    if (rateLimitBuckets.size > 500) {
+      for (const [k, stamps] of rateLimitBuckets.entries()) {
+        const alive = stamps.filter((ts) => now - ts < 15 * 60 * 1000);
+        if (alive.length === 0) rateLimitBuckets.delete(k);
+        else rateLimitBuckets.set(k, alive);
+      }
+    }
+    const recent = (rateLimitBuckets.get(key) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      rateLimitBuckets.set(key, recent);
+      return true;
+    }
+    recent.push(now);
+    rateLimitBuckets.set(key, recent);
+    return false;
+  }
+
+  // First-run Founder claim/setup (atomically locked once 1+ user exists)
   app.post('/api/auth/setup', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited('auth_setup', clientIp, 5, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        error: 'Too many setup attempts. Please wait a few minutes and try again.',
+      });
+    }
+
+    const requiredSetupToken = process.env.SETUP_TOKEN?.trim();
+    if (requiredSetupToken) {
+      const provided = String(req.headers['x-setup-token'] || '');
+      if (provided !== requiredSetupToken) {
+        return res.status(403).json({
+          error: 'Valid setup bootstrap token required.',
+        });
+      }
+    }
+
     const parsed = setupSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid setup details.' });
     }
 
     try {
-      const existingCount = await countUsers();
-      if (existingCount > 0) {
+      const passwordHash = hashPassword(parsed.data.password);
+      const user = await createInitialFounder({
+        fullName: parsed.data.fullName,
+        email: parsed.data.email,
+        passwordHash,
+      });
+
+      if (!user) {
         return res.status(409).json({
           error: 'Founder account is already configured. Please sign in instead.',
         });
       }
 
-      const passwordHash = hashPassword(parsed.data.password);
-      const user = await createUser({
-        fullName: parsed.data.fullName,
-        email: parsed.data.email,
-        role: 'founder',
-        passwordHash,
-      });
-
       const session = generateSessionToken();
-      await createSession(session.tokenHash, user.id);
+      await createSession(session.tokenHash, user.id, session.expiresAt);
 
       await addAuditEvent({
         actor: user.fullName,
@@ -380,6 +459,13 @@ async function startServer() {
 
   // Password sign-in
   app.post('/api/auth/login', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited('auth_login', clientIp, 10, 15 * 60 * 1000)) {
+      return res.status(429).json({
+        error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+      });
+    }
+
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Please enter a valid email and password.' });
@@ -392,7 +478,7 @@ async function startServer() {
       }
 
       const session = generateSessionToken();
-      await createSession(session.tokenHash, userRecord.id);
+      await createSession(session.tokenHash, userRecord.id, session.expiresAt);
 
       const user: AuthUser = {
         id: userRecord.id,
@@ -595,18 +681,46 @@ async function startServer() {
 
     const now = new Date().toISOString();
     const { action, replyText } = parsed.data;
+    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
+    let deliveryMessage: string | undefined;
 
     if (action === 'approve_send') {
-      enquiry.status = 'approved_sent';
-      enquiry.handledBy = 'human_approved';
-      enquiry.finalReply = replyText?.trim() || enquiry.draftReply;
-      enquiry.firstResponseAt = enquiry.firstResponseAt ?? now;
-      enquiry.resolvedAt = now;
+      const outboundText = replyText?.trim() || enquiry.draftReply;
+      enquiry.finalReply = outboundText;
+      const emailResult = await sendOutboundEmail({
+        to: enquiry.clientEmail,
+        subject: `Re: ${enquiry.subject}`,
+        text: outboundText,
+        senderName: data.settings.emailSenderName,
+      });
+
+      if (emailResult.ok) {
+        enquiry.status = 'approved_sent';
+        enquiry.handledBy = 'human_approved';
+        enquiry.firstResponseAt = enquiry.firstResponseAt ?? emailResult.sentAt;
+        enquiry.resolvedAt = emailResult.sentAt;
+        enquiry.deliveryProviderId = emailResult.providerId;
+        enquiry.deliveryError = undefined;
+        deliveryStatus = 'sent';
+        deliveryMessage = 'Reply approved and dispatched via outbound email.';
+      } else if (emailResult.status === 'not_configured') {
+        enquiry.status = 'approved_queued';
+        enquiry.handledBy = 'human_approved';
+        enquiry.deliveryError = emailResult.error;
+        deliveryStatus = 'not_configured';
+        deliveryMessage =
+          'Reply approved and saved, but NOT emailed yet (configure EMAIL_API_KEY and EMAIL_FROM_ADDRESS).';
+      } else {
+        enquiry.status = 'delivery_failed';
+        enquiry.handledBy = 'pending';
+        enquiry.deliveryError = emailResult.error;
+        deliveryStatus = 'failed';
+        deliveryMessage = `Email dispatch failed (retryable): ${emailResult.error}`;
+      }
     } else if (action === 'take_over') {
       enquiry.status = 'taken_over';
       enquiry.handledBy = 'human_takeover';
       enquiry.finalReply = replyText?.trim() || `${req.user!.fullName} took over this conversation directly.`;
-      enquiry.firstResponseAt = enquiry.firstResponseAt ?? now;
       enquiry.resolvedAt = now;
     } else if (action === 'reject') {
       enquiry.status = 'rejected';
@@ -620,7 +734,12 @@ async function startServer() {
     await updateEnquiry(enquiry);
 
     const actionLabels: Record<typeof action, string> = {
-      approve_send: `${req.user!.fullName} approved & sent reply to ${enquiry.clientName}`,
+      approve_send:
+        deliveryStatus === 'sent'
+          ? `${req.user!.fullName} approved & emailed reply to ${enquiry.clientName}`
+          : deliveryStatus === 'not_configured'
+            ? `${req.user!.fullName} approved reply for ${enquiry.clientName} (queued — email not configured)`
+            : `${req.user!.fullName} approved reply for ${enquiry.clientName} (send failed — retryable)`,
       take_over: `${req.user!.fullName} took over ${enquiry.clientName}`,
       reject: `${req.user!.fullName} rejected draft for ${enquiry.clientName}`,
       escalate: `${req.user!.fullName} escalated ${enquiry.clientName} for Founder review`,
@@ -628,13 +747,21 @@ async function startServer() {
 
     await addAuditEvent({
       actor: req.user!.fullName,
-      action,
+      action:
+        action === 'approve_send' && deliveryStatus !== 'sent'
+          ? `approve_send_${deliveryStatus}`
+          : action,
       entityType: 'enquiry',
       entityId: enquiry.id,
       summary: actionLabels[action],
     });
 
-    return res.json({ enquiry, workspace: await buildWorkspacePayload(req.user!) });
+    return res.json({
+      enquiry,
+      deliveryStatus,
+      deliveryMessage,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
   });
 
   // Update client opt-out or stage
@@ -841,18 +968,43 @@ async function startServer() {
       await upsertClient(client);
     }
 
+    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
+    let summaryMessage = rule.reason;
+
     if (parsed.data.action === 'send') {
       if (!rule.canSend) {
         fu.status = rule.nextStatus;
         fu.stopReason = rule.reason;
       } else {
-        fu.unansweredCount += 1;
-        fu.lastSentAt = new Date().toISOString();
-        fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
-        fu.stopReason =
-          fu.unansweredCount >= fu.maxAttempts
-            ? 'Reached max of 2 unanswered messages. Further automated outreach stopped.'
-            : undefined;
+        const emailResult = await sendOutboundEmail({
+          to: fu.clientEmail,
+          subject: fu.subject,
+          text: fu.draftMessage,
+          senderName: data.settings.emailSenderName,
+        });
+        if (emailResult.ok) {
+          fu.unansweredCount += 1;
+          fu.lastSentAt = emailResult.sentAt;
+          fu.deliveryProviderId = emailResult.providerId;
+          fu.deliveryError = undefined;
+          fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
+          fu.stopReason =
+            fu.unansweredCount >= fu.maxAttempts
+              ? 'Reached max of 2 unanswered messages. Further automated outreach stopped.'
+              : undefined;
+          deliveryStatus = 'sent';
+          summaryMessage = `Follow-up emailed to ${fu.clientEmail} (attempt ${fu.unansweredCount}/${fu.maxAttempts}).`;
+        } else if (emailResult.status === 'not_configured') {
+          fu.status = 'due';
+          fu.deliveryError = emailResult.error;
+          deliveryStatus = 'not_configured';
+          summaryMessage = 'Follow-up kept due — not sent because outbound email is not configured.';
+        } else {
+          fu.status = 'due';
+          fu.deliveryError = emailResult.error;
+          deliveryStatus = 'failed';
+          summaryMessage = `Follow-up delivery failed (retryable): ${emailResult.error}`;
+        }
       }
     } else {
       fu.status = rule.nextStatus;
@@ -863,57 +1015,34 @@ async function startServer() {
 
     await addAuditEvent({
       actor: req.user!.fullName,
-      action: `followup_${parsed.data.action}`,
+      action:
+        parsed.data.action === 'send' && deliveryStatus !== 'sent'
+          ? `followup_send_${deliveryStatus}`
+          : `followup_${parsed.data.action}`,
       entityType: 'followup',
       entityId: fu.id,
-      summary: `${fu.clientName}: ${rule.reason}`,
+      summary: `${fu.clientName}: ${summaryMessage}`,
     });
 
-    return res.json({ followUp: fu, rule, workspace: await buildWorkspacePayload(req.user!) });
+    return res.json({
+      followUp: fu,
+      rule,
+      deliveryStatus,
+      deliveryMessage: summaryMessage,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
   });
 
-  // Run deterministic follow-up scheduler tick
+  // Run deterministic follow-up scheduler tick (manual trigger sharing background worker)
   app.post('/api/followups/tick', requireAuth, async (req, res) => {
-    const data = await loadWorkspaceData();
-    let processed = 0;
-    let stopped = 0;
-    let sent = 0;
-
-    for (const fu of data.followUps) {
-      if (fu.status !== 'due') continue;
-      processed += 1;
-      const client = data.clients.find((c) => c.id === fu.clientId);
-      const rule = evaluateFollowUpRule({
-        followUp: fu,
-        clientOptedOut: Boolean(client?.optedOut),
-        clientReplied: false,
-        clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
-      });
-      if (!rule.canSend) {
-        fu.status = rule.nextStatus;
-        fu.stopReason = rule.reason;
-        stopped += 1;
-      } else {
-        fu.unansweredCount += 1;
-        fu.lastSentAt = new Date().toISOString();
-        fu.status = fu.unansweredCount >= fu.maxAttempts ? 'stopped_max_attempts' : 'sent';
-        if (fu.unansweredCount >= fu.maxAttempts) {
-          fu.stopReason = 'Stopped after 2 unanswered follow-up messages per policy.';
-        }
-        sent += 1;
-      }
-      await updateFollowUp(fu);
-    }
-
-    await addAuditEvent({
-      actor: `Follow-up Scheduler (${req.user!.fullName})`,
-      action: 'scheduler_tick',
-      entityType: 'followup',
-      entityId: 'batch',
-      summary: `Scheduler processed ${processed} due follow-up(s): ${sent} sent, ${stopped} stopped by rules`,
+    const result = await runFollowUpSchedulerTick(
+      `Follow-up Scheduler (${req.user!.fullName})`,
+      { auditWhenEmpty: true }
+    );
+    return res.json({
+      ...result,
+      workspace: await buildWorkspacePayload(req.user!),
     });
-
-    return res.json({ processed, sent, stopped, workspace: await buildWorkspacePayload(req.user!) });
   });
 
   // Knowledge Base CRUD (Founder-only mutations; staff can read)
@@ -1090,18 +1219,47 @@ async function startServer() {
     return res.json(reply);
   });
 
-  // Run 60-enquiry evaluation benchmark against live approved knowledge docs
+  // Run 60-enquiry deterministic rules evaluation against live approved knowledge docs
   app.post('/api/evaluations/run', requireAuth, async (req, res) => {
     const data = await loadWorkspaceData();
     const report = runSixtyEnquiryEvaluation(EVALUATION_SCENARIOS, data.knowledgeDocs);
     await insertEvaluationRun(report);
 
     await addAuditEvent({
-      actor: `AI Evaluation Harness (${req.user!.fullName})`,
+      actor: `Deterministic Evaluator (${req.user!.fullName})`,
       action: 'evaluation_completed',
       entityType: 'evaluation',
       entityId: report.id,
-      summary: `60-enquiry benchmark: ${report.classificationAccuracy}% classification, ${report.groundedAnswerRate}% grounded, ${report.wrongAnswerRate}% wrong-answer`,
+      summary: `60-enquiry deterministic benchmark: ${report.classificationAccuracy}% classification, ${report.groundedAnswerRate}% grounded, ${report.wrongAnswerRate}% wrong-answer`,
+    });
+
+    return res.json({ report, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  // Run separate live Gemini evaluation over a stratified sample (Founder-only to protect API quota)
+  app.post('/api/evaluations/run-live', requireAuth, requireRole('founder'), async (req, res) => {
+    if (!isGeminiConfigured()) {
+      return res.status(400).json({
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      });
+    }
+    const schema = z.object({ limit: z.number().int().min(1).max(20).default(12) });
+    const parsed = schema.safeParse(req.body ?? {});
+    const limit = parsed.success ? parsed.data.limit : 12;
+
+    const data = await loadWorkspaceData();
+    const report = await runLiveGeminiEvaluation(EVALUATION_SCENARIOS, data.knowledgeDocs, {
+      limit,
+      vectorSearch: vectorSearchApprovedDocs,
+    });
+    await insertEvaluationRun(report);
+
+    await addAuditEvent({
+      actor: `Live Gemini Evaluator (${req.user!.fullName})`,
+      action: 'live_evaluation_completed',
+      entityType: 'evaluation',
+      entityId: report.id,
+      summary: `Live Gemini eval (${report.modelUsed}, ${report.promptVersion}, ${report.totalScenarios} cases): ${report.classificationAccuracy}% classification, ${report.groundedAnswerRate}% grounded, avg ${report.avgLatencyMs ?? 0}ms, ${report.failedCallsCount ?? 0} error(s)`,
     });
 
     return res.json({ report, workspace: await buildWorkspacePayload(req.user!) });
@@ -1164,9 +1322,19 @@ async function startServer() {
       workflowRuns: data.workflowRuns,
       auditEvents: data.auditEvents,
       latestEvaluation: data.latestEvaluation,
+      latestLiveEvaluation: data.latestLiveEvaluation,
       baseline: data.baseline,
       settings: data.settings,
     });
+  });
+
+  app.post('/api/retention/enforce', requireAuth, requireRole('founder'), async (req, res) => {
+    const data = await loadWorkspaceData();
+    const sweep = await enforceDataRetention(
+      data.settings.dataRetentionDays,
+      `Retention Sweep (${req.user!.fullName})`
+    );
+    return res.json({ sweep, workspace: await buildWorkspacePayload(req.user!) });
   });
 
   app.post('/api/data/purge', requireAuth, requireRole('founder'), async (req, res) => {
@@ -1175,13 +1343,14 @@ async function startServer() {
   });
 
   // Vite dev middleware or production static files
-  if (process.env.NODE_ENV !== 'production') {
+  const attachVite = options.attachVite ?? true;
+  if (attachVite && process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (attachVite) {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
@@ -1189,13 +1358,24 @@ async function startServer() {
     });
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp({ attachVite: true });
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     console.log(`BLEN Consult server listening on http://localhost:${port}`);
+    startBackgroundScheduler();
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isEntrypoint =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isEntrypoint) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Pool } from 'pg';
+import { SESSION_TTL_MS } from './auth';
+import { runDatabaseMigrations } from './migrations';
 import type {
   AppSettings,
   AuditEvent,
@@ -51,6 +53,7 @@ export interface WorkspaceData {
   workflowRuns: WorkflowRunRecord[];
   auditEvents: AuditEvent[];
   latestEvaluation: EvaluationReport | null;
+  latestLiveEvaluation: EvaluationReport | null;
   settings: AppSettings;
   baseline: BaselineMetrics;
 }
@@ -79,12 +82,20 @@ const DEFAULT_BASELINE: BaselineMetrics = {
   notes: '',
 };
 
-const LOCAL_STORE_DIR = path.resolve(process.cwd(), '.data');
-const LOCAL_STORE_PATH = path.join(LOCAL_STORE_DIR, 'blen-normalized.json');
+function getLocalStoreDir(): string {
+  return process.env.LOCAL_STORE_DIR?.trim()
+    ? path.resolve(process.env.LOCAL_STORE_DIR.trim())
+    : path.resolve(process.cwd(), '.data');
+}
+
+function getLocalStorePath(): string {
+  return path.join(getLocalStoreDir(), 'blen-normalized.json');
+}
 
 let pool: Pool | null = null;
 let databaseMode: 'neon_postgres' | 'local_fallback' = 'local_fallback';
 let pgvectorEnabled = false;
+let appliedMigrations: string[] = [];
 let initialized = false;
 
 function buildEmptyLocalStore(): LocalNormalizedStore {
@@ -108,10 +119,11 @@ let localStore: LocalNormalizedStore = buildEmptyLocalStore();
 
 function persistLocalStore(): void {
   try {
-    if (!fs.existsSync(LOCAL_STORE_DIR)) {
-      fs.mkdirSync(LOCAL_STORE_DIR, { recursive: true });
+    const dir = getLocalStoreDir();
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(LOCAL_STORE_PATH, JSON.stringify(localStore, null, 2), 'utf8');
+    fs.writeFileSync(getLocalStorePath(), JSON.stringify(localStore, null, 2), 'utf8');
   } catch (err) {
     console.warn('Could not persist local store:', (err as Error)?.message);
   }
@@ -119,8 +131,9 @@ function persistLocalStore(): void {
 
 function loadLocalStore(): void {
   try {
-    if (fs.existsSync(LOCAL_STORE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(LOCAL_STORE_PATH, 'utf8')) as Partial<LocalNormalizedStore>;
+    const filePath = getLocalStorePath();
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<LocalNormalizedStore>;
       localStore = {
         users: Array.isArray(parsed.users) ? parsed.users : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
@@ -221,6 +234,8 @@ function mapEnquiryRow(row: Record<string, unknown>): EnquiryRecord {
     handledBy: row.handled_by as EnquiryRecord['handledBy'],
     threadId: String(row.thread_id),
     workflowRunId: row.workflow_run_id ? String(row.workflow_run_id) : undefined,
+    deliveryProviderId: row.delivery_provider_id ? String(row.delivery_provider_id) : undefined,
+    deliveryError: row.delivery_error ? String(row.delivery_error) : undefined,
   };
 }
 
@@ -257,6 +272,8 @@ function mapFollowUpRow(row: Record<string, unknown>): FollowUpRecord {
     status: row.status as FollowUpRecord['status'],
     lastSentAt: row.last_sent_at ? toIso(row.last_sent_at) : undefined,
     stopReason: row.stop_reason ? String(row.stop_reason) : undefined,
+    deliveryProviderId: row.delivery_provider_id ? String(row.delivery_provider_id) : undefined,
+    deliveryError: row.delivery_error ? String(row.delivery_error) : undefined,
     createdAt: toIso(row.created_at),
   };
 }
@@ -311,6 +328,17 @@ function mapEvaluationRow(row: Record<string, unknown>): EvaluationReport {
   return {
     id: String(row.id),
     ranAt: toIso(row.ran_at),
+    mode: row.mode === 'gemini_live' ? 'gemini_live' : 'deterministic_rules',
+    modelUsed: row.model_used ? String(row.model_used) : 'deterministic-rules',
+    promptVersion: row.prompt_version ? String(row.prompt_version) : 'rules-v1',
+    avgLatencyMs:
+      row.avg_latency_ms === null || row.avg_latency_ms === undefined
+        ? undefined
+        : Number(row.avg_latency_ms),
+    failedCallsCount:
+      row.failed_calls_count === null || row.failed_calls_count === undefined
+        ? undefined
+        : Number(row.failed_calls_count),
     totalScenarios: Number(row.total_scenarios),
     classificationAccuracy: Number(row.classification_accuracy),
     groundedAnswerRate: Number(row.grounded_answer_rate),
@@ -374,7 +402,14 @@ export async function initDatabase(): Promise<void> {
   initialized = true;
 
   const databaseUrl = process.env.DATABASE_URL?.trim();
+  const isProduction = process.env.NODE_ENV === 'production';
   if (!databaseUrl) {
+    if (isProduction) {
+      initialized = false;
+      throw new Error(
+        'DATABASE_URL is required in production. Refusing to fall back to local JSON storage.'
+      );
+    }
     databaseMode = 'local_fallback';
     pgvectorEnabled = false;
     loadLocalStore();
@@ -385,7 +420,7 @@ export async function initDatabase(): Promise<void> {
     const isLocalHost = /localhost|127\.0\.0\.1/.test(databaseUrl);
     pool = new Pool({
       connectionString: databaseUrl,
-      ssl: isLocalHost ? false : { rejectUnauthorized: false },
+      ssl: isLocalHost ? false : { rejectUnauthorized: true },
       max: 10,
       idleTimeoutMillis: 30000,
     });
@@ -400,196 +435,8 @@ export async function initDatabase(): Promise<void> {
       pgvectorEnabled = false;
     }
 
-    // Normalized relational schema aligned with Proposal Sections 7, 8 & 13
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        email TEXT NOT NULL UNIQUE,
-        full_name TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('founder', 'staff')),
-        password_hash TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS sessions (
-        token_hash TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS clients (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL UNIQUE,
-        company TEXT NOT NULL DEFAULT '',
-        phone TEXT,
-        stage TEXT NOT NULL DEFAULT 'new_enquiry',
-        interest TEXT NOT NULL DEFAULT '',
-        consent_given BOOLEAN NOT NULL DEFAULT TRUE,
-        consent_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        opted_out BOOLEAN NOT NULL DEFAULT FALSE,
-        opted_out_at TIMESTAMPTZ,
-        source_channel TEXT NOT NULL DEFAULT 'website_form',
-        notes TEXT NOT NULL DEFAULT '',
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS enquiries (
-        id TEXT PRIMARY KEY,
-        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
-        client_name TEXT NOT NULL,
-        client_email TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        message TEXT NOT NULL,
-        category TEXT NOT NULL,
-        urgency TEXT NOT NULL,
-        need TEXT NOT NULL DEFAULT '',
-        preferred_time TEXT,
-        missing_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
-        reason_badge TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL,
-        confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ai_recommendation TEXT NOT NULL DEFAULT '',
-        draft_reply TEXT NOT NULL DEFAULT '',
-        final_reply TEXT,
-        citations JSONB NOT NULL DEFAULT '[]'::jsonb,
-        sensitive_action BOOLEAN NOT NULL DEFAULT FALSE,
-        prompt_injection_flag BOOLEAN NOT NULL DEFAULT FALSE,
-        suggested_slot TEXT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        first_response_at TIMESTAMPTZ,
-        resolved_at TIMESTAMPTZ,
-        handled_by TEXT NOT NULL DEFAULT 'pending',
-        thread_id TEXT NOT NULL,
-        workflow_run_id TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS consultations (
-        id TEXT PRIMARY KEY,
-        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
-        client_name TEXT NOT NULL,
-        client_email TEXT NOT NULL,
-        title TEXT NOT NULL,
-        date TEXT NOT NULL,
-        time TEXT NOT NULL,
-        duration_minutes INTEGER NOT NULL DEFAULT 45,
-        status TEXT NOT NULL DEFAULT 'confirmed',
-        booked_automatically BOOLEAN NOT NULL DEFAULT FALSE,
-        reminder_sent BOOLEAN NOT NULL DEFAULT FALSE,
-        notes TEXT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_consultations_active_slot
-        ON consultations (date, time)
-        WHERE status <> 'cancelled';
-
-      CREATE TABLE IF NOT EXISTS follow_ups (
-        id TEXT PRIMARY KEY,
-        client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
-        client_name TEXT NOT NULL,
-        client_email TEXT NOT NULL,
-        enquiry_id TEXT,
-        subject TEXT NOT NULL,
-        draft_message TEXT NOT NULL,
-        due_date TEXT NOT NULL,
-        unanswered_count INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 2,
-        status TEXT NOT NULL DEFAULT 'scheduled',
-        last_sent_at TIMESTAMPTZ,
-        stop_reason TEXT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS knowledge_docs (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        source TEXT NOT NULL,
-        category TEXT NOT NULL,
-        owner TEXT NOT NULL,
-        version TEXT NOT NULL,
-        approval_status TEXT NOT NULL DEFAULT 'draft',
-        access_level TEXT NOT NULL DEFAULT 'internal',
-        content TEXT NOT NULL,
-        embedding_json DOUBLE PRECISION[],
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS workflow_runs (
-        id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        enquiry_id TEXT,
-        label TEXT NOT NULL,
-        outcome TEXT NOT NULL,
-        autonomy_level TEXT NOT NULL,
-        confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
-        steps JSONB NOT NULL DEFAULT '[]'::jsonb,
-        model_used TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS audit_events (
-        id TEXT PRIMARY KEY,
-        actor TEXT NOT NULL,
-        action TEXT NOT NULL,
-        entity_type TEXT NOT NULL,
-        entity_id TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS evaluation_runs (
-        id TEXT PRIMARY KEY,
-        ran_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        total_scenarios INTEGER NOT NULL,
-        classification_accuracy DOUBLE PRECISION NOT NULL,
-        grounded_answer_rate DOUBLE PRECISION NOT NULL,
-        wrong_answer_rate DOUBLE PRECISION NOT NULL,
-        booking_optout_correctness DOUBLE PRECISION NOT NULL,
-        escalation_accuracy DOUBLE PRECISION NOT NULL,
-        passed_target BOOLEAN NOT NULL,
-        results JSONB NOT NULL DEFAULT '[]'::jsonb
-      );
-
-      CREATE TABLE IF NOT EXISTS app_settings (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        autonomy_level TEXT NOT NULL DEFAULT 'balanced',
-        ai_disclosure_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-        ai_disclosure_text TEXT NOT NULL,
-        data_retention_days INTEGER NOT NULL DEFAULT 365,
-        ndpa_notice_text TEXT NOT NULL,
-        email_sender_name TEXT NOT NULL DEFAULT 'BLEN Consult Operations',
-        working_hours_start TEXT NOT NULL DEFAULT '09:00',
-        working_hours_end TEXT NOT NULL DEFAULT '17:00',
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-
-      CREATE TABLE IF NOT EXISTS baseline_metrics (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        first_response_minutes DOUBLE PRECISION,
-        pct_replies_under_5_min DOUBLE PRECISION,
-        pct_bookings_without_manual_steps DOUBLE PRECISION,
-        founder_admin_hours_per_week DOUBLE PRECISION,
-        kb_answer_accuracy_pct DOUBLE PRECISION,
-        validated_with_founder BOOLEAN NOT NULL DEFAULT FALSE,
-        notes TEXT NOT NULL DEFAULT '',
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-
-    if (pgvectorEnabled) {
-      try {
-        await pool.query(
-          'ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS embedding vector(768)'
-        );
-      } catch {
-        // Keep embedding_json fallback if vector column alteration is unavailable
-        pgvectorEnabled = false;
-      }
-    }
+    // Apply versioned database migrations tracked in schema_migrations
+    appliedMigrations = await runDatabaseMigrations(pool, { pgvectorEnabled });
 
     // Seed ONLY neutral configuration defaults (zero mock operational data)
     await pool.query(
@@ -622,25 +469,25 @@ export async function initDatabase(): Promise<void> {
 
     databaseMode = 'neon_postgres';
     console.log(
-      `Connected to Neon PostgreSQL normalized schema (pgvector: ${pgvectorEnabled ? 'enabled' : 'unavailable'})`
+      `Connected to Neon PostgreSQL normalized schema (migrations: ${appliedMigrations.length}, pgvector: ${pgvectorEnabled ? 'enabled' : 'unavailable'})`
     );
   } catch (err) {
-    console.warn(
-      'Neon PostgreSQL connection failed; falling back to empty local store:',
-      (err as Error)?.message
-    );
     pool = null;
-    databaseMode = 'local_fallback';
+    initialized = false;
     pgvectorEnabled = false;
-    loadLocalStore();
+    appliedMigrations = [];
+    throw new Error(
+      `Failed to connect to PostgreSQL (refusing silent fallback to local storage): ${(err as Error)?.message}`
+    );
   }
 }
 
 export function getDatabaseStatus(): {
   databaseMode: 'neon_postgres' | 'local_fallback';
   pgvectorEnabled: boolean;
+  appliedMigrations: string[];
 } {
-  return { databaseMode, pgvectorEnabled };
+  return { databaseMode, pgvectorEnabled, appliedMigrations: [...appliedMigrations] };
 }
 
 // ============================================================================
@@ -724,13 +571,60 @@ export async function deleteUserById(userId: string): Promise<boolean> {
   return localStore.users.length < before;
 }
 
+export async function createInitialFounder(input: {
+  email: string;
+  fullName: string;
+  passwordHash: string;
+}): Promise<AuthUser | null> {
+  const user: UserRecord = {
+    id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    email: input.email.trim().toLowerCase(),
+    fullName: input.fullName.trim(),
+    role: 'founder',
+    passwordHash: input.passwordHash,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent first-run Founder setup attempts atomically
+      await client.query('SELECT pg_advisory_xact_lock(72819421)');
+      const countRes = await client.query('SELECT COUNT(*)::int AS cnt FROM users');
+      if (Number(countRes.rows[0]?.cnt ?? 0) > 0) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const res = await client.query(
+        `INSERT INTO users (id, email, full_name, role, password_hash, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, email, full_name, role, password_hash, created_at`,
+        [user.id, user.email, user.fullName, user.role, user.passwordHash, user.createdAt]
+      );
+      await client.query('COMMIT');
+      return toAuthUser(mapUserRow(res.rows[0]));
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  if (localStore.users.length > 0) return null;
+  localStore.users.push(user);
+  persistLocalStore();
+  return toAuthUser(user);
+}
+
 export async function createSession(
   tokenHash: string,
   userId: string,
-  ttlMs = 1000 * 60 * 60 * 24
+  expiresAtOverride?: string
 ): Promise<void> {
   const createdAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  const expiresAt = expiresAtOverride ?? new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
   if (databaseMode === 'neon_postgres' && pool) {
     await pool.query(
@@ -790,6 +684,7 @@ export async function loadWorkspaceData(): Promise<WorkspaceData> {
       runsRes,
       auditsRes,
       evalRes,
+      liveEvalRes,
       settingsRes,
       baselineRes,
     ] = await Promise.all([
@@ -800,7 +695,8 @@ export async function loadWorkspaceData(): Promise<WorkspaceData> {
       pool.query('SELECT * FROM knowledge_docs ORDER BY updated_at DESC'),
       pool.query('SELECT * FROM workflow_runs ORDER BY created_at DESC LIMIT 100'),
       pool.query('SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 150'),
-      pool.query('SELECT * FROM evaluation_runs ORDER BY ran_at DESC LIMIT 1'),
+      pool.query("SELECT * FROM evaluation_runs WHERE mode <> 'gemini_live' ORDER BY ran_at DESC LIMIT 1"),
+      pool.query("SELECT * FROM evaluation_runs WHERE mode = 'gemini_live' ORDER BY ran_at DESC LIMIT 1"),
       pool.query('SELECT * FROM app_settings WHERE id = 1'),
       pool.query('SELECT * FROM baseline_metrics WHERE id = 1'),
     ]);
@@ -814,6 +710,7 @@ export async function loadWorkspaceData(): Promise<WorkspaceData> {
       workflowRuns: runsRes.rows.map(mapWorkflowRunRow),
       auditEvents: auditsRes.rows.map(mapAuditRow),
       latestEvaluation: evalRes.rows.length > 0 ? mapEvaluationRow(evalRes.rows[0]) : null,
+      latestLiveEvaluation: liveEvalRes.rows.length > 0 ? mapEvaluationRow(liveEvalRes.rows[0]) : null,
       settings: settingsRes.rows.length > 0 ? mapSettingsRow(settingsRes.rows[0]) : { ...DEFAULT_SETTINGS },
       baseline: baselineRes.rows.length > 0 ? mapBaselineRow(baselineRes.rows[0]) : { ...DEFAULT_BASELINE },
     };
@@ -827,7 +724,10 @@ export async function loadWorkspaceData(): Promise<WorkspaceData> {
     knowledgeDocs: [...localStore.knowledgeDocs],
     workflowRuns: [...localStore.workflowRuns],
     auditEvents: [...localStore.auditEvents],
-    latestEvaluation: localStore.evaluationRuns[0] ?? null,
+    latestEvaluation:
+      localStore.evaluationRuns.find((r) => r.mode !== 'gemini_live') ?? null,
+    latestLiveEvaluation:
+      localStore.evaluationRuns.find((r) => r.mode === 'gemini_live') ?? null,
     settings: { ...localStore.settings, businessDate: new Date().toISOString().slice(0, 10) },
     baseline: { ...localStore.baseline },
   };
@@ -891,13 +791,15 @@ export async function insertEnquiry(enquiry: EnquiryRecord): Promise<void> {
          category, urgency, need, preferred_time, missing_fields, reason_badge,
          status, confidence, ai_recommendation, draft_reply, final_reply,
          citations, sensitive_action, prompt_injection_flag, suggested_slot,
-         created_at, first_response_at, resolved_at, handled_by, thread_id, workflow_run_id
+         created_at, first_response_at, resolved_at, handled_by, thread_id, workflow_run_id,
+         delivery_provider_id, delivery_error
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,
          $8,$9,$10,$11,$12::jsonb,$13,
          $14,$15,$16,$17,$18,
          $19::jsonb,$20,$21,$22,
-         $23,$24,$25,$26,$27,$28
+         $23,$24,$25,$26,$27,$28,
+         $29,$30
        )`,
       [
         enquiry.id,
@@ -928,6 +830,8 @@ export async function insertEnquiry(enquiry: EnquiryRecord): Promise<void> {
         enquiry.handledBy,
         enquiry.threadId,
         enquiry.workflowRunId ?? null,
+        enquiry.deliveryProviderId ?? null,
+        enquiry.deliveryError ?? null,
       ]
     );
     return;
@@ -944,7 +848,9 @@ export async function updateEnquiry(enquiry: EnquiryRecord): Promise<void> {
          handled_by = $3,
          final_reply = $4,
          first_response_at = $5,
-         resolved_at = $6
+         resolved_at = $6,
+         delivery_provider_id = $7,
+         delivery_error = $8
        WHERE id = $1`,
       [
         enquiry.id,
@@ -953,6 +859,8 @@ export async function updateEnquiry(enquiry: EnquiryRecord): Promise<void> {
         enquiry.finalReply ?? null,
         enquiry.firstResponseAt ?? null,
         enquiry.resolvedAt ?? null,
+        enquiry.deliveryProviderId ?? null,
+        enquiry.deliveryError ?? null,
       ]
     );
     return;
@@ -1049,8 +957,8 @@ export async function insertFollowUp(fu: FollowUpRecord): Promise<void> {
       `INSERT INTO follow_ups (
          id, client_id, client_name, client_email, enquiry_id, subject,
          draft_message, due_date, unanswered_count, max_attempts, status,
-         last_sent_at, stop_reason, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+         last_sent_at, stop_reason, delivery_provider_id, delivery_error, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         fu.id,
         fu.clientId,
@@ -1065,6 +973,8 @@ export async function insertFollowUp(fu: FollowUpRecord): Promise<void> {
         fu.status,
         fu.lastSentAt ?? null,
         fu.stopReason ?? null,
+        fu.deliveryProviderId ?? null,
+        fu.deliveryError ?? null,
         fu.createdAt,
       ]
     );
@@ -1078,12 +988,24 @@ export async function updateFollowUp(fu: FollowUpRecord): Promise<void> {
   if (databaseMode === 'neon_postgres' && pool) {
     await pool.query(
       `UPDATE follow_ups SET
-         unanswered_count = $2,
-         status = $3,
-         last_sent_at = $4,
-         stop_reason = $5
+         due_date = $2,
+         unanswered_count = $3,
+         status = $4,
+         last_sent_at = $5,
+         stop_reason = $6,
+         delivery_provider_id = $7,
+         delivery_error = $8
        WHERE id = $1`,
-      [fu.id, fu.unansweredCount, fu.status, fu.lastSentAt ?? null, fu.stopReason ?? null]
+      [
+        fu.id,
+        fu.dueDate,
+        fu.unansweredCount,
+        fu.status,
+        fu.lastSentAt ?? null,
+        fu.stopReason ?? null,
+        fu.deliveryProviderId ?? null,
+        fu.deliveryError ?? null,
+      ]
     );
     return;
   }
@@ -1231,8 +1153,9 @@ export async function insertEvaluationRun(report: EvaluationReport): Promise<voi
       `INSERT INTO evaluation_runs (
          id, ran_at, total_scenarios, classification_accuracy, grounded_answer_rate,
          wrong_answer_rate, booking_optout_correctness, escalation_accuracy,
-         passed_target, results
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
+         passed_target, results, mode, model_used, prompt_version,
+         avg_latency_ms, failed_calls_count
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15)`,
       [
         report.id,
         report.ranAt,
@@ -1244,6 +1167,11 @@ export async function insertEvaluationRun(report: EvaluationReport): Promise<voi
         report.escalationAccuracy,
         report.passedTarget,
         JSON.stringify(report.results),
+        report.mode ?? 'deterministic_rules',
+        report.modelUsed ?? 'deterministic-rules',
+        report.promptVersion ?? 'rules-v1',
+        report.avgLatencyMs ?? null,
+        report.failedCallsCount ?? null,
       ]
     );
     return;
@@ -1401,3 +1329,164 @@ export async function purgePartnerData(actorName: string): Promise<void> {
     summary: 'Partner & personal records deleted per NDPA 2023 end-of-challenge policy.',
   });
 }
+
+export interface RetentionSweepResult {
+  retentionDays: number;
+  expiredSessionsDeleted: number;
+  followUpsDeleted: number;
+  consultationsDeleted: number;
+  enquiriesDeleted: number;
+  workflowRunsDeleted: number;
+  auditEventsDeleted: number;
+  clientsDeleted: number;
+}
+
+export async function enforceDataRetention(
+  retentionDays: number,
+  actorName = 'Retention Worker'
+): Promise<RetentionSweepResult> {
+  const days = Math.max(30, Math.min(3650, Math.floor(Number(retentionDays) || 365)));
+  const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+  const cutoffDate = cutoffIso.slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  let expiredSessionsDeleted = 0;
+  let followUpsDeleted = 0;
+  let consultationsDeleted = 0;
+  let enquiriesDeleted = 0;
+  let workflowRunsDeleted = 0;
+  let auditEventsDeleted = 0;
+  let clientsDeleted = 0;
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const sessRes = await pool.query('DELETE FROM sessions WHERE expires_at < $1::timestamptz', [nowIso]);
+    expiredSessionsDeleted = sessRes.rowCount ?? 0;
+
+    const fuRes = await pool.query(
+      `DELETE FROM follow_ups
+       WHERE created_at < $1::timestamptz AND status NOT IN ('scheduled', 'due')`,
+      [cutoffIso]
+    );
+    followUpsDeleted = fuRes.rowCount ?? 0;
+
+    const conRes = await pool.query(
+      `DELETE FROM consultations
+       WHERE created_at < $1::timestamptz AND date < $2 AND status IN ('completed', 'cancelled')`,
+      [cutoffIso, cutoffDate]
+    );
+    consultationsDeleted = conRes.rowCount ?? 0;
+
+    const enqRes = await pool.query('DELETE FROM enquiries WHERE created_at < $1::timestamptz', [cutoffIso]);
+    enquiriesDeleted = enqRes.rowCount ?? 0;
+
+    const wfRes = await pool.query(
+      `DELETE FROM workflow_runs
+       WHERE created_at < $1::timestamptz
+         AND id NOT IN (SELECT workflow_run_id FROM enquiries WHERE workflow_run_id IS NOT NULL)`,
+      [cutoffIso]
+    );
+    workflowRunsDeleted = wfRes.rowCount ?? 0;
+
+    const audRes = await pool.query('DELETE FROM audit_events WHERE created_at < $1::timestamptz', [cutoffIso]);
+    auditEventsDeleted = audRes.rowCount ?? 0;
+
+    const cliRes = await pool.query(
+      `DELETE FROM clients
+       WHERE stage <> 'active_client'
+         AND created_at < $1::timestamptz
+         AND id NOT IN (SELECT client_id FROM enquiries)
+         AND id NOT IN (SELECT client_id FROM consultations)
+         AND id NOT IN (SELECT client_id FROM follow_ups)`,
+      [cutoffIso]
+    );
+    clientsDeleted = cliRes.rowCount ?? 0;
+  } else {
+    const prevSessions = localStore.sessions.length;
+    localStore.sessions = localStore.sessions.filter((s) => s.expiresAt >= nowIso);
+    expiredSessionsDeleted = prevSessions - localStore.sessions.length;
+
+    const prevFollowUps = localStore.followUps.length;
+    localStore.followUps = localStore.followUps.filter(
+      (fu) => fu.createdAt >= cutoffIso || fu.status === 'scheduled' || fu.status === 'due'
+    );
+    followUpsDeleted = prevFollowUps - localStore.followUps.length;
+
+    const prevConsultations = localStore.consultations.length;
+    localStore.consultations = localStore.consultations.filter(
+      (c) =>
+        c.createdAt >= cutoffIso ||
+        c.date >= cutoffDate ||
+        (c.status !== 'completed' && c.status !== 'cancelled')
+    );
+    consultationsDeleted = prevConsultations - localStore.consultations.length;
+
+    const prevEnquiries = localStore.enquiries.length;
+    localStore.enquiries = localStore.enquiries.filter((e) => e.createdAt >= cutoffIso);
+    enquiriesDeleted = prevEnquiries - localStore.enquiries.length;
+
+    const activeRunIds = new Set(
+      localStore.enquiries.map((e) => e.workflowRunId).filter((id): id is string => Boolean(id))
+    );
+    const prevRuns = localStore.workflowRuns.length;
+    localStore.workflowRuns = localStore.workflowRuns.filter(
+      (w) => w.createdAt >= cutoffIso || activeRunIds.has(w.id)
+    );
+    workflowRunsDeleted = prevRuns - localStore.workflowRuns.length;
+
+    const prevAudit = localStore.auditEvents.length;
+    localStore.auditEvents = localStore.auditEvents.filter((a) => a.createdAt >= cutoffIso);
+    auditEventsDeleted = prevAudit - localStore.auditEvents.length;
+
+    const referencedClients = new Set<string>([
+      ...localStore.enquiries.map((e) => e.clientId),
+      ...localStore.consultations.map((c) => c.clientId),
+      ...localStore.followUps.map((f) => f.clientId),
+    ]);
+    const prevClients = localStore.clients.length;
+    localStore.clients = localStore.clients.filter(
+      (c) =>
+        c.stage === 'active_client' ||
+        c.createdAt >= cutoffIso ||
+        referencedClients.has(c.id)
+    );
+    clientsDeleted = prevClients - localStore.clients.length;
+
+    const anyRemoved =
+      expiredSessionsDeleted +
+        followUpsDeleted +
+        consultationsDeleted +
+        enquiriesDeleted +
+        workflowRunsDeleted +
+        auditEventsDeleted +
+        clientsDeleted >
+      0;
+    if (anyRemoved) {
+      persistLocalStore();
+    }
+  }
+
+  const operationalDeleted =
+    followUpsDeleted + consultationsDeleted + enquiriesDeleted + workflowRunsDeleted + clientsDeleted;
+
+  if (operationalDeleted > 0) {
+    await addAuditEvent({
+      actor: actorName,
+      action: 'retention_enforced',
+      entityType: 'data',
+      entityId: 'retention',
+      summary: `NDPA retention sweep (${days}d window): removed ${enquiriesDeleted} enquiries, ${followUpsDeleted} follow-ups, ${consultationsDeleted} consultations, ${clientsDeleted} inactive contacts`,
+    });
+  }
+
+  return {
+    retentionDays: days,
+    expiredSessionsDeleted,
+    followUpsDeleted,
+    consultationsDeleted,
+    enquiriesDeleted,
+    workflowRunsDeleted,
+    auditEventsDeleted,
+    clientsDeleted,
+  };
+}
+

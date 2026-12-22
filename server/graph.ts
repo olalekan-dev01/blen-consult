@@ -37,6 +37,10 @@ export interface RunEnquiryGraphInput {
   existingConsultations: ConsultationRecord[];
   knowledgeDocs: KnowledgeDoc[];
   settings: AppSettings;
+  vectorSearch?: (
+    queryEmbedding: number[],
+    topK: number
+  ) => Promise<Array<{ doc: KnowledgeDoc; similarity: number }>>;
 }
 
 export interface RunEnquiryGraphOutput {
@@ -115,15 +119,37 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
       };
     })
 
-    // STEP 2 & 3 — Approved-only RAG retrieval (pgvector / Gemini embeddings or lexical fallback)
+    // STEP 2 — Approved-only RAG retrieval (prefers native PostgreSQL pgvector cosine search)
     .addNode('retrieveApprovedKnowledge', async (state) => {
       const start = Date.now();
       const query = `${state.input.subject} ${state.input.message}`;
       const queryEmbedding = await generateTextEmbedding(query);
-      const citations = retrieveApprovedDocs(query, state.input.knowledgeDocs, {
-        queryEmbedding: queryEmbedding ?? undefined,
-        topK: 3,
-      });
+
+      let citations: Citation[] = [];
+      let retrievalSource = 'in-memory lexical/cosine fallback';
+
+      if (queryEmbedding && state.input.vectorSearch) {
+        const pgHits = await state.input.vectorSearch(queryEmbedding, 3);
+        const filtered = pgHits.filter((hit) => hit.similarity >= 0.35);
+        if (filtered.length > 0) {
+          citations = filtered.map((hit) => ({
+            docId: hit.doc.id,
+            title: hit.doc.title,
+            version: hit.doc.version,
+            category: hit.doc.category,
+            score: Number(hit.similarity.toFixed(2)),
+            excerpt: hit.doc.content.slice(0, 260),
+          }));
+          retrievalSource = 'native pgvector cosine search';
+        }
+      }
+
+      if (citations.length === 0) {
+        citations = retrieveApprovedDocs(query, state.input.knowledgeDocs, {
+          queryEmbedding: queryEmbedding ?? undefined,
+          topK: 3,
+        });
+      }
 
       return {
         citations,
@@ -134,8 +160,8 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
             type: 'ai',
             summary:
               citations.length > 0
-                ? `Retrieved ${citations.length} approved document(s) (top: ${citations[0].title} v${citations[0].version})`
-                : 'No approved knowledge document met grounding threshold',
+                ? `Retrieved ${citations.length} approved doc(s) via ${retrievalSource} (top: ${citations[0].title} v${citations[0].version})`
+                : `No approved knowledge document met threshold (${retrievalSource})`,
             durationMs: Math.max(8, Date.now() - start),
             outcome: citations.length > 0 ? 'ok' : 'flagged',
           },
@@ -490,17 +516,14 @@ export async function runEnquiryWorkflow(input: RunEnquiryGraphInput): Promise<R
     confidence: Number(finalState.confidence.toFixed(2)),
     aiRecommendation: finalState.aiRecommendation,
     draftReply: finalState.draftReply,
-    finalReply: finalState.routingStatus === 'auto_handled' ? finalState.draftReply : undefined,
+    finalReply: undefined,
     citations: finalState.citations,
     sensitiveAction: finalState.sensitiveAction,
     promptInjectionFlag: finalState.promptInjectionFlag,
     suggestedSlot: finalState.suggestedSlot,
     createdAt: nowIso,
-    firstResponseAt:
-      finalState.routingStatus === 'auto_handled'
-        ? new Date(Date.now() + 35000).toISOString()
-        : undefined,
-    resolvedAt: finalState.routingStatus === 'auto_handled' ? nowIso : undefined,
+    firstResponseAt: undefined,
+    resolvedAt: undefined,
     handledBy: finalState.handledBy,
     threadId,
     workflowRunId: runId,

@@ -22,9 +22,24 @@ export function FollowUpsView({ workspace, onAction, onRunTick }: FollowUpsViewP
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D8E5F8] bg-[#EEF4FF] px-5 py-4">
-        <div className="text-[13.5px] text-slate-800">
-          <strong className="font-semibold text-[#081A38]">Active stop rules:</strong> Automated follow-ups stop immediately after{' '}
-          <strong>2 unanswered messages</strong>, when a prospect replies, when a consultation is booked, or whenever a contact asks to stop.
+        <div className="text-[13.5px] text-slate-800 space-y-1">
+          <div>
+            <strong className="font-semibold text-[#081A38]">Active stop rules:</strong> Automated follow-ups stop immediately after{' '}
+            <strong>2 unanswered messages</strong>, when a prospect replies, when a consultation is booked, or whenever a contact asks to stop.
+          </div>
+          {workspace.health.scheduler && (
+            <div className="text-[12px] text-slate-600 tabular-nums">
+              Background scheduler:{' '}
+              <strong>
+                {workspace.health.scheduler.enabled
+                  ? `Active (every ${workspace.health.scheduler.intervalMinutes} min)`
+                  : 'Paused'}
+              </strong>
+              {workspace.health.scheduler.lastTickAt
+                ? ` · Last tick: ${new Date(workspace.health.scheduler.lastTickAt).toLocaleTimeString()}`
+                : ' · Waiting for first scheduled tick'}
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -72,6 +87,11 @@ export function FollowUpsView({ workspace, onAction, onRunTick }: FollowUpsViewP
                     <span className="text-slate-500">· {fu.stopReason}</span>
                   )}
                 </div>
+                {fu.deliveryError && (
+                  <p className="text-[12px] font-medium text-[#B45309]">
+                    Delivery status: {fu.deliveryError}
+                  </p>
+                )}
               </div>
 
               {!isStopped && (

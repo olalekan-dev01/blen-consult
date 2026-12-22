@@ -30,11 +30,11 @@
 ## 4. NDPA 2023 Data Protection
 
 - **Consent & data minimisation:** Public and internal enquiry endpoints require explicit `consentGiven: true` confirmation and collect only fields needed to handle enquiries and scheduling.
-- **Retention & transparency:** Configurable `dataRetentionDays` (default `365`), immutable `audit_events` logging actor/action/timestamp, and Founder-only JSON export (`GET /api/export`).
+- **Retention & transparency:** Configurable `dataRetentionDays` (default `365`), automated retention expiry sweeps (`enforceDataRetention` executed during scheduler ticks plus Founder-only `POST /api/retention/enforce` — deleting aged operational records while preserving active retainer clients, approved knowledge, and user accounts), immutable `audit_events` logging actor/action/timestamp, and Founder-only JSON export (`GET /api/export`).
 - **End-of-challenge cleanup:** `POST /api/data/purge` removes all partner/operational records, internal documents, evaluation runs, and audit logs while keeping login accounts intact.
 
 ## 5. Known Production Hardening Items (Post-MVP / Pre-Public Launch)
 
-- Add rate limiting (e.g., per-IP throttling) on `/api/auth/login`, `/api/auth/setup`, and `/api/public/enquiries` before exposing publicly on the open internet.
-- Enforce `ssl: { rejectUnauthorized: true }` when deploying outside managed environments with trusted CA bundles.
+- **Implemented hardening:** Per-IP sliding-window rate limiting on `/api/auth/login` (10 / 15 min), `/api/auth/setup` (5 / 15 min), and `/api/public/enquiries` (20 / 15 min); strict PostgreSQL TLS certificate verification (`rejectUnauthorized: true`) for remote hosts; atomic `pg_advisory_xact_lock` on first-run Founder claim with optional `SETUP_TOKEN`; aligned 7-day session expiry across `server/auth.ts` and `server/db.ts`; versioned transactional database migrations (`server/migrations.ts` → `schema_migrations`); automated & manual NDPA data-retention expiry enforcement; fail-fast startup when `DATABASE_URL` fails or is missing in production.
+- **Remaining before public launch:** Durable distributed rate-limit store (e.g., Redis/PostgreSQL) and server-side secure session cookie restoration if cross-refresh persistence is required.
 - Add automated backup verification and external error/security monitoring (e.g., Sentry or Langfuse) during pilot rollout.

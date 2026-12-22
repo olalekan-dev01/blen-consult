@@ -37,8 +37,10 @@ const FILTER_TABS = [
 const STATUS_LABELS: Record<EnquiryRecord['status'], string> = {
   needs_review: 'Needs review',
   escalated: 'Escalated',
-  auto_handled: 'Auto-handled',
-  approved_sent: 'Approved & sent',
+  auto_handled: 'Auto-handled & sent',
+  approved_sent: 'Approved & emailed',
+  approved_queued: 'Approved (email not configured)',
+  delivery_failed: 'Send failed (retryable)',
   taken_over: 'Taken over',
   rejected: 'Rejected',
   duplicate: 'Duplicate',
@@ -69,6 +71,7 @@ export function InboxView({ workspace, initialFilter, onReview, onSubmitEnquiry 
       if (
         filter === 'resolved' &&
         e.status !== 'approved_sent' &&
+        e.status !== 'approved_queued' &&
         e.status !== 'taken_over' &&
         e.status !== 'rejected'
       ) {
@@ -270,7 +273,7 @@ export function InboxView({ workspace, initialFilter, onReview, onSubmitEnquiry 
                   Submit test enquiry (Step 1 → LangGraph)
                 </h2>
                 <p className="mt-0.5 text-[13px] text-slate-500">
-                  Runs the full 7-step workflow: guardrails, approved RAG, classification, calendar check, and Autonomy Dial routing.
+                  Runs the 5-node LangGraph workflow (guardrails, approved RAG, classification, calendar check, and Autonomy Dial routing) plus database audit persistence.
                 </p>
               </div>
               <button

@@ -1,0 +1,40 @@
+name: BLEN Consult CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Typecheck, Test & Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run unit and isolated server integration tests
+        env:
+          DATABASE_URL: ''
+          GEMINI_API_KEY: ''
+          EMAIL_API_KEY: ''
+          EMAIL_FROM_ADDRESS: ''
+          SCHEDULER_ENABLED: 'false'
+        run: npm test
+
+      - name: Build production frontend and server bundle
+        run: npm run build

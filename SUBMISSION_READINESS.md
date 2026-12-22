@@ -14,7 +14,7 @@ This file tracks every required and optional deliverable for the **Final MVP Sub
 
 | Deliverable | Portal Requirement | Current Status | Evidence / Path | Owner |
 | :--- | :--- | :---: | :--- | :--- |
-| **GitHub repository** | Required — linked on ATF team page; real source code, schema, AI, tests, docs, `.env.example`, `LICENSE` | **Code ready; repo link pending** | Source code in root (`src/`, `server/`, `server.ts`, `docs/`, `README.md`, `LICENSE`, `NOTICE`, `.env.example`) | Endurance Ogashi / Olalekan Abolaji |
+| **GitHub repository** | Required — linked on ATF team page; real source code, schema, AI, tests, docs, `.env.example`, `LICENSE` | **Repo live (`olalekan-dev01/blen-consult`)** — CI + tests configured | Source code in root (`src/`, `server/`, `server.ts`, `server/integration.test.ts`, `.github/workflows/ci.yml`, `docs/`, `README.md`, `LICENSE`, `NOTICE`, `.env.example`) | Endurance Ogashi / Olalekan Abolaji |
 | **Apache 2.0 confirmation checkbox** | Required declaration before submission | **Ready to verify & tick** | Full Apache 2.0 text in [`LICENSE`](./LICENSE) + [`NOTICE`](./NOTICE); 216/216 installed npm packages scanned (0 copyleft/restrictive/unknown) | Endurance Ogashi |
 | **MP4 demonstration video** | Required — max **100 MB** | **Not started** *(record after live BLEN data & UAT)* | Follow Section 3 walkthrough script below | Olalekan Abolaji / Endurance Ogashi |
 | **PowerPoint presentation** | Required — ~12–15 slides | **Not started** *(build after real baselines & UAT)* | Follow Section 4 slide outline below | Olalekan Abolaji / Team |
@@ -47,7 +47,7 @@ Record a single continuous real flow (target **4–6 minutes**, 1080p MP4 compre
 1. **Introduction (20s):** BLEN Consult bottleneck + what the platform automates vs. keeps human-controlled.
 2. **Authentication & RBAC (20s):** Founder sign-in (`scrypt` + session auth, showing Founder vs. Staff role model).
 3. **Dashboard Overview (30s):** Live KPIs loaded from Neon PostgreSQL (`Handled automatically`, `Needs your decision`, `Consultations today`, `Follow-ups on time`), pipeline, and Automation Health bar.
-4. **Live Enquiry → LangGraph (60s):** Submit a real enquiry with NDPA consent → show live 7-step LangGraph classification, safety guard, approved RAG citations, and routing.
+4. **Live Enquiry → LangGraph (60s):** Submit a real enquiry with NDPA consent → show live 5-node LangGraph classification, safety guard, approved RAG citations, routing, and honest email dispatch status.
 5. **CRM & Client Pipeline (25s):** Inspect the newly created/updated client record, interaction history, consent timestamp, and opt-out toggle.
 6. **Consultation Scheduling (35s):** Check live availability, book an open slot, and demonstrate deterministic double-booking prevention.
 7. **Knowledge Base & AI Assistant (40s):** Show approved-only documents, ask a grounded question (with source citation), and ask an uncovered question (clean escalation).
@@ -81,7 +81,7 @@ Record a single continuous real flow (target **4–6 minutes**, 1080p MP4 compre
 
 - [ ] No secrets in git history or `.env.example`; `.gitignore` excludes `.env`, `.data/`, and `public/assets/aistudio/`
 - [ ] Re-run dependency license audit after final `package.json` lock; confirm **Apache 2.0** text in `LICENSE`
-- [ ] `npm run test`, `npm run lint`, and `npm run build` all pass on the tagged release commit
+- [ ] `npm run test`, `npm run lint`, `npm run build`, and GitHub Actions CI all pass on the tagged release commit
 - [ ] GitHub repository linked on the ATF team page and publicly readable by evaluators
 - [ ] Real BLEN discovery baseline recorded and approved docs indexed in Neon PostgreSQL + `pgvector`
 - [ ] Live 60-enquiry evaluation executed and documented in `docs/AI_EVALUATION.md`

@@ -29,6 +29,8 @@ export type EnquiryStatus =
   | 'escalated'
   | 'auto_handled'
   | 'approved_sent'
+  | 'approved_queued'
+  | 'delivery_failed'
   | 'taken_over'
   | 'rejected'
   | 'duplicate';
@@ -101,6 +103,8 @@ export interface EnquiryRecord {
   handledBy: 'ai_auto' | 'human_approved' | 'human_takeover' | 'pending';
   threadId: string;
   workflowRunId?: string;
+  deliveryProviderId?: string;
+  deliveryError?: string;
 }
 
 export interface ConsultationRecord {
@@ -133,6 +137,8 @@ export interface FollowUpRecord {
   status: 'due' | 'scheduled' | 'sent' | 'stopped_replied' | 'stopped_converted' | 'stopped_optout' | 'stopped_max_attempts';
   lastSentAt?: string;
   stopReason?: string;
+  deliveryProviderId?: string;
+  deliveryError?: string;
   createdAt: string;
 }
 
@@ -212,11 +218,20 @@ export interface EvaluationScenarioResult {
   wrongAnswer: boolean;
   actionCorrect: boolean;
   citationsCount: number;
+  retrievedTitles?: string[];
+  latencyMs?: number;
+  modelUsed?: string;
+  error?: string;
 }
 
 export interface EvaluationReport {
   id: string;
   ranAt: string;
+  mode?: 'deterministic_rules' | 'gemini_live';
+  modelUsed?: string;
+  promptVersion?: string;
+  avgLatencyMs?: number;
+  failedCallsCount?: number;
   totalScenarios: number;
   classificationAccuracy: number;
   groundedAnswerRate: number;
@@ -255,10 +270,16 @@ export interface SystemHealth {
   pgvectorEnabled: boolean;
   geminiConfigured: boolean;
   emailConfigured: boolean;
-  calendarMode: 'internal_live' | 'external_connected';
+  calendarMode: 'internal_live';
   approvedDocsCount: number;
   totalDocsCount: number;
   workflowEngine: 'langgraph_ready';
+  scheduler?: {
+    enabled: boolean;
+    intervalMinutes: number;
+    running: boolean;
+    lastTickAt: string | null;
+  };
 }
 
 export interface AssistantReply {
@@ -299,6 +320,7 @@ export interface WorkspacePayload {
   auditEvents: AuditEvent[];
   evalScenarios: EvaluationScenario[];
   latestEvaluation: EvaluationReport | null;
+  latestLiveEvaluation: EvaluationReport | null;
   baseline: BaselineMetrics;
   settings: AppSettings;
   health: SystemHealth;

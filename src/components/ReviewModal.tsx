@@ -93,6 +93,16 @@ export function ReviewModal({
             </div>
           )}
 
+          {enquiry.deliveryError && (
+            <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
+              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600 mt-0.5" />
+              <div>
+                <div className="font-semibold">Outbound email not dispatched</div>
+                <p className="mt-0.5 text-amber-800">{enquiry.deliveryError}</p>
+              </div>
+            </div>
+          )}
+
           <div>
             <h3 className="text-[13px] font-semibold text-slate-700">Original enquiry</h3>
             <p className="mt-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-[14px] leading-relaxed text-slate-800">

@@ -12,16 +12,22 @@ This plan tracks the actual build sequence under the **Zero-Mock Policy** and ke
 ### Phase 1 — Architecture, Normalized Data & Governance
 - [x] Selected unified TypeScript stack matching the approved proposal's 4-layer architecture ([`docs/ADR-001-architecture.md`](./docs/ADR-001-architecture.md))
 - [x] Connected live **Neon PostgreSQL** with **`pgvector`** enabled
-- [x] Replaced prototype JSONB snapshot with **12 normalized relational tables** (`users`, `sessions`, `clients`, `enquiries`, `consultations`, `follow_ups`, `knowledge_docs`, `workflow_runs`, `audit_events`, `evaluation_runs`, `app_settings`, `baseline_metrics`) using parameterized SQL
+- [x] Replaced prototype JSONB snapshot with **12 normalized relational tables** tracked by versioned transactional migrations (`server/migrations.ts` → `schema_migrations`) using parameterized SQL
 - [x] Enforced double-booking protection via both deterministic checks and a partial unique DB index `(date, time) WHERE status <> 'cancelled'`
 
 ### Phase 2 — Dashboard & Core Operational Views
-- [x] Built all 9 operational views matching the approved design (`Overview`, `Inbox`, `Clients`, `Consultations`, `Follow-ups`, `Knowledge Base`, `Automations`, `Reports`, `Settings`)
+- [x] Built all 9 operational views matching the approved design (`Overview`, `Inbox`, `Clients`, `Consultations`, `Follow-ups`, `Knowledge Base`, `Automations`, `Reports`, `Settings`) with formal `/login`, `/enquire`, and `/dashboard/*` client routes
 - [x] Removed all mock operational rows (`server/seed.ts`), hardcoded KPI deltas, fake timestamps, fallback percentages, and quick-fill presets
 - [x] Added honest empty states across dashboard cards, tables, and reports (`—` until real data exists)
 
 ### Phase 3 — AI Orchestration, Auth & RBAC
-- [x] Implemented stateful `@langchain/langgraph` 7-step client journey workflow (`server/graph.ts`)
+- [x] Implemented stateful `@langchain/langgraph` **5-node** client journey workflow (`server/graph.ts`) plus 2 external deterministic services (follow-up scheduler/email dispatcher & PostgreSQL audit persistence)
+- [x] Removed fabricated `+35s` `firstResponseAt` timestamp and wired real HTTPS transactional email dispatch (`server/email.ts`) with honest `approved_queued` / `delivery_failed` states
+- [x] Hardened Neon PostgreSQL TLS (`rejectUnauthorized: true`), fail-fast startup in production, atomic `createInitialFounder` claim, aligned 7-day session TTL, and auth rate limiting
+- [x] Published GitHub repository at `https://github.com/olalekan-dev01/blen-consult`
+- [x] Added guarded background follow-up scheduler (`server/scheduler.ts`, default 15 min, overlap-protected) and NDPA 2023 retention expiry enforcement (`enforceDataRetention` + `POST /api/retention/enforce`)
+- [x] Connected main LangGraph RAG retrieval node directly to native PostgreSQL `pgvector` cosine search (`vectorSearchApprovedDocs`) with lexical fallback logging
+- [x] Implemented separate **live Gemini evaluation** layer (`POST /api/evaluations/run-live`, Founder-only) tracking model, prompt version, retrieved citations, latency, and errors — never blended with deterministic rules scores
 - [x] Integrated server-side `@google/genai` (`gemini-helium` Interactions API & `gemini-embedding-2` 768-dim embeddings)
 - [x] Implemented first-run Founder Claim setup (`POST /api/auth/setup`, locked permanently once 1+ user exists)
 - [x] Implemented `scrypt` password hashing, `timingSafeEqual` verification, SHA-256 hashed DB sessions held in React memory only, and Founder-vs-Staff RBAC
@@ -29,6 +35,7 @@ This plan tracks the actual build sequence under the **Zero-Mock Policy** and ke
 
 ### Phase 4 — Submission Readiness & Open-Source Hygiene
 - [x] Replaced short license header with full **Apache License 2.0** text in [`LICENSE`](./LICENSE) and added [`NOTICE`](./NOTICE)
+- [x] Renamed `package.json` to `blen-consult`, added isolated end-to-end API/Auth/RBAC integration tests (`server/integration.test.ts`), and configured GitHub Actions CI (`.github/workflows/ci.yml`)
 - [x] Scanned all 216 installed npm packages (0 copyleft, proprietary, or unknown licenses)
 - [x] Updated `.gitignore` to exclude `.env*` (except `.env.example`), `.data/`, `server.js`, temporary screenshots, and `public/assets/aistudio/`
 - [x] Added [`SUBMISSION_READINESS.md`](./SUBMISSION_READINESS.md), [`docs/API.md`](./docs/API.md), [`docs/SECURITY.md`](./docs/SECURITY.md), and [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)

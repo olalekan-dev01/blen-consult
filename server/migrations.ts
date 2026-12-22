@@ -1,0 +1,273 @@
+import type { Pool } from 'pg';
+
+export interface MigrationDefinition {
+  version: string;
+  description: string;
+  up: (pool: Pool, context: { pgvectorEnabled: boolean }) => Promise<void>;
+}
+
+const MIGRATIONS: MigrationDefinition[] = [
+  {
+    version: '001_initial_schema',
+    description: 'Create core 12 normalized relational tables and unique active consultation index',
+    up: async (pool) => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('founder', 'staff')),
+          password_hash TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS clients (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL UNIQUE,
+          company TEXT NOT NULL DEFAULT '',
+          phone TEXT,
+          stage TEXT NOT NULL DEFAULT 'new_enquiry',
+          interest TEXT NOT NULL DEFAULT '',
+          consent_given BOOLEAN NOT NULL DEFAULT TRUE,
+          consent_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          opted_out BOOLEAN NOT NULL DEFAULT FALSE,
+          opted_out_at TIMESTAMPTZ,
+          source_channel TEXT NOT NULL DEFAULT 'website_form',
+          notes TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS enquiries (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+          client_name TEXT NOT NULL,
+          client_email TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          message TEXT NOT NULL,
+          category TEXT NOT NULL,
+          urgency TEXT NOT NULL,
+          need TEXT NOT NULL DEFAULT '',
+          preferred_time TEXT,
+          missing_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+          reason_badge TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+          ai_recommendation TEXT NOT NULL DEFAULT '',
+          draft_reply TEXT NOT NULL DEFAULT '',
+          final_reply TEXT,
+          citations JSONB NOT NULL DEFAULT '[]'::jsonb,
+          sensitive_action BOOLEAN NOT NULL DEFAULT FALSE,
+          prompt_injection_flag BOOLEAN NOT NULL DEFAULT FALSE,
+          suggested_slot TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          first_response_at TIMESTAMPTZ,
+          resolved_at TIMESTAMPTZ,
+          handled_by TEXT NOT NULL DEFAULT 'pending',
+          thread_id TEXT NOT NULL,
+          workflow_run_id TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS consultations (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+          client_name TEXT NOT NULL,
+          client_email TEXT NOT NULL,
+          title TEXT NOT NULL,
+          date TEXT NOT NULL,
+          time TEXT NOT NULL,
+          duration_minutes INTEGER NOT NULL DEFAULT 45,
+          status TEXT NOT NULL DEFAULT 'confirmed',
+          booked_automatically BOOLEAN NOT NULL DEFAULT FALSE,
+          reminder_sent BOOLEAN NOT NULL DEFAULT FALSE,
+          notes TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_consultations_active_slot
+          ON consultations (date, time)
+          WHERE status <> 'cancelled';
+
+        CREATE TABLE IF NOT EXISTS follow_ups (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+          client_name TEXT NOT NULL,
+          client_email TEXT NOT NULL,
+          enquiry_id TEXT,
+          subject TEXT NOT NULL,
+          draft_message TEXT NOT NULL,
+          due_date TEXT NOT NULL,
+          unanswered_count INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 2,
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          last_sent_at TIMESTAMPTZ,
+          stop_reason TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS knowledge_docs (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          source TEXT NOT NULL,
+          category TEXT NOT NULL,
+          owner TEXT NOT NULL,
+          version TEXT NOT NULL,
+          approval_status TEXT NOT NULL DEFAULT 'draft',
+          access_level TEXT NOT NULL DEFAULT 'internal',
+          content TEXT NOT NULL,
+          embedding_json DOUBLE PRECISION[],
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          enquiry_id TEXT,
+          label TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          autonomy_level TEXT NOT NULL,
+          confidence DOUBLE PRECISION NOT NULL DEFAULT 0,
+          steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+          model_used TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+          id TEXT PRIMARY KEY,
+          actor TEXT NOT NULL,
+          action TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS evaluation_runs (
+          id TEXT PRIMARY KEY,
+          ran_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          total_scenarios INTEGER NOT NULL,
+          classification_accuracy DOUBLE PRECISION NOT NULL,
+          grounded_answer_rate DOUBLE PRECISION NOT NULL,
+          wrong_answer_rate DOUBLE PRECISION NOT NULL,
+          booking_optout_correctness DOUBLE PRECISION NOT NULL,
+          escalation_accuracy DOUBLE PRECISION NOT NULL,
+          passed_target BOOLEAN NOT NULL,
+          results JSONB NOT NULL DEFAULT '[]'::jsonb
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          autonomy_level TEXT NOT NULL DEFAULT 'balanced',
+          ai_disclosure_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          ai_disclosure_text TEXT NOT NULL,
+          data_retention_days INTEGER NOT NULL DEFAULT 365,
+          ndpa_notice_text TEXT NOT NULL,
+          email_sender_name TEXT NOT NULL DEFAULT 'BLEN Consult Operations',
+          working_hours_start TEXT NOT NULL DEFAULT '09:00',
+          working_hours_end TEXT NOT NULL DEFAULT '17:00',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS baseline_metrics (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          first_response_minutes DOUBLE PRECISION,
+          pct_replies_under_5_min DOUBLE PRECISION,
+          pct_bookings_without_manual_steps DOUBLE PRECISION,
+          founder_admin_hours_per_week DOUBLE PRECISION,
+          kb_answer_accuracy_pct DOUBLE PRECISION,
+          validated_with_founder BOOLEAN NOT NULL DEFAULT FALSE,
+          notes TEXT NOT NULL DEFAULT '',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+    },
+  },
+  {
+    version: '002_outbound_email_tracking',
+    description: 'Add provider delivery ID and error columns to enquiries and follow_ups',
+    up: async (pool) => {
+      await pool.query(`
+        ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS delivery_provider_id TEXT;
+        ALTER TABLE enquiries ADD COLUMN IF NOT EXISTS delivery_error TEXT;
+        ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS delivery_provider_id TEXT;
+        ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS delivery_error TEXT;
+      `);
+    },
+  },
+  {
+    version: '003_evaluation_modes',
+    description: 'Separate deterministic rules evaluations from live Gemini model runs',
+    up: async (pool) => {
+      await pool.query(`
+        ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'deterministic_rules';
+        ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS model_used TEXT;
+        ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS prompt_version TEXT;
+        ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS avg_latency_ms INTEGER;
+        ALTER TABLE evaluation_runs ADD COLUMN IF NOT EXISTS failed_calls_count INTEGER;
+      `);
+    },
+  },
+  {
+    version: '004_pgvector_knowledge_embeddings',
+    description: 'Add 768-dimension pgvector embedding column to knowledge_docs when vector extension is enabled',
+    up: async (pool, context) => {
+      if (!context.pgvectorEnabled) return;
+      await pool.query('ALTER TABLE knowledge_docs ADD COLUMN IF NOT EXISTS embedding vector(768)');
+    },
+  },
+];
+
+export async function runDatabaseMigrations(
+  pool: Pool,
+  context: { pgvectorEnabled: boolean }
+): Promise<string[]> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      description TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const appliedRes = await pool.query('SELECT version FROM schema_migrations ORDER BY version ASC');
+  const applied = new Set(appliedRes.rows.map((r) => String(r.version)));
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) continue;
+
+    // 004_pgvector depends on optional pgvector support; skip recording if disabled so it can apply later
+    if (migration.version === '004_pgvector_knowledge_embeddings' && !context.pgvectorEnabled) {
+      continue;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await migration.up(pool, context);
+      await client.query(
+        `INSERT INTO schema_migrations (version, description)
+         VALUES ($1, $2)
+         ON CONFLICT (version) DO NOTHING`,
+        [migration.version, migration.description]
+      );
+      await client.query('COMMIT');
+      applied.add(migration.version);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  return Array.from(applied).sort();
+}

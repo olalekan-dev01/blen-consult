@@ -404,11 +404,11 @@ export function OverviewView({ workspace, onNavigate, onReview }: OverviewViewPr
           </span>
           <span className="text-slate-200 hidden sm:inline" aria-hidden="true">|</span>
           <span className="font-medium text-slate-700 whitespace-nowrap">
-            Email: {health.emailConfigured ? 'connected' : 'internal queue'}
+            Email: {health.emailConfigured ? 'configured' : 'not configured'}
           </span>
           <span className="text-slate-200 hidden md:inline" aria-hidden="true">|</span>
           <span className="font-medium text-slate-700 whitespace-nowrap">
-            Calendar: {health.calendarMode === 'external_connected' ? 'connected' : 'live internal'}
+            Calendar: internal live
           </span>
           <span className="text-slate-200 hidden md:inline" aria-hidden="true">|</span>
           <span className="font-medium text-slate-700 tabular-nums whitespace-nowrap">

@@ -44,7 +44,7 @@ const VIEW_HEADERS: Record<NavView, { kicker: string; title: string; subtitle: s
   inbox: {
     kicker: 'ENQUIRY TRIAGE',
     title: 'Inbox',
-    subtitle: 'Capture website and email enquiries through the LangGraph 7-step workflow.',
+    subtitle: 'Capture website and email enquiries through the 5-node LangGraph workflow.',
   },
   clients: {
     kicker: 'CRM RECORDS',
@@ -83,6 +83,32 @@ const VIEW_HEADERS: Record<NavView, { kicker: string; title: string; subtitle: s
   },
 };
 
+const VIEW_TO_PATH: Record<NavView, string> = {
+  overview: '/dashboard',
+  inbox: '/dashboard/inbox',
+  clients: '/dashboard/clients',
+  consultations: '/dashboard/consultations',
+  followups: '/dashboard/follow-ups',
+  knowledge: '/dashboard/knowledge-base',
+  automations: '/dashboard/automations',
+  reports: '/dashboard/reports',
+  settings: '/dashboard/settings',
+};
+
+function pathToView(rawPath: string): NavView | null {
+  const clean = rawPath.replace(/\/+$/, '') || '/';
+  if (clean === '/dashboard') return 'overview';
+  const entry = (Object.entries(VIEW_TO_PATH) as Array<[NavView, string]>).find(
+    ([, target]) => target === clean
+  );
+  return entry ? entry[0] : null;
+}
+
+function isPublicEnquirePath(rawPath: string): boolean {
+  const clean = rawPath.replace(/\/+$/, '') || '/';
+  return clean === '/enquire';
+}
+
 export default function App() {
   const [pathname, setPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? window.location.pathname : '/'
@@ -93,7 +119,9 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<NavView>('overview');
+  const [activeView, setActiveView] = useState<NavView>(() =>
+    typeof window !== 'undefined' ? pathToView(window.location.pathname) ?? 'overview' : 'overview'
+  );
   const [viewFilter, setViewFilter] = useState<string | undefined>(undefined);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -148,23 +176,49 @@ export default function App() {
   }, [checkAuthStatus]);
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () => {
+      const next = window.location.pathname;
+      setPathname(next);
+      const matchedView = pathToView(next);
+      if (matchedView) {
+        setActiveView(matchedView);
+      }
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  function navigatePath(nextPath: string) {
-    if (window.location.pathname !== nextPath) {
-      window.history.pushState({}, '', nextPath);
+  const navigatePath = useCallback((nextPath: string, replace = false) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      if (replace) {
+        window.history.replaceState({}, '', nextPath);
+      } else {
+        window.history.pushState({}, '', nextPath);
+      }
     }
     setPathname(nextPath);
-  }
+  }, []);
+
+  useEffect(() => {
+    if (loading || isPublicEnquirePath(pathname)) return;
+    if (!authToken || !workspace) {
+      if (pathname === '/' || (!pathToView(pathname) && pathname !== '/login')) {
+        navigatePath('/login', true);
+      }
+      return;
+    }
+    if (pathname === '/' || pathname === '/login' || !pathToView(pathname)) {
+      navigatePath(VIEW_TO_PATH[activeView], true);
+    }
+  }, [activeView, authToken, loading, navigatePath, pathname, workspace]);
 
   function handleAuthSuccess(token: string, wsPayload: unknown) {
     setAuthToken(token);
     setWorkspace(wsPayload as WorkspacePayload);
     setNeedsSetup(false);
-    setActiveView('overview');
+    const requestedView = pathToView(pathname) ?? 'overview';
+    setActiveView(requestedView);
+    navigatePath(VIEW_TO_PATH[requestedView], true);
     setError(null);
   }
 
@@ -181,6 +235,7 @@ export default function App() {
       setWorkspace(null);
       setReviewState(null);
       setNotificationsOpen(false);
+      navigatePath('/login', true);
       void checkAuthStatus();
     }
   }
@@ -189,6 +244,7 @@ export default function App() {
     setActiveView(view);
     setViewFilter(filter);
     setNotificationsOpen(false);
+    navigatePath(VIEW_TO_PATH[view]);
   }
 
   async function handleReviewSubmit(
@@ -208,12 +264,13 @@ export default function App() {
       setWorkspace(json.workspace);
       setReviewState(null);
       const msgs: Record<typeof action, string> = {
-        approve_send: 'Reply approved and logged.',
+        approve_send: json.deliveryMessage || 'Reply approved.',
         take_over: 'Taken over by reviewer.',
         reject: 'Draft rejected.',
         escalate: 'Enquiry kept in escalated queue.',
       };
-      showToast(msgs[action]);
+      const isErr = action === 'approve_send' && json.deliveryStatus === 'failed';
+      showToast(msgs[action], isErr ? 'err' : 'ok');
     } catch (err) {
       showToast((err as Error)?.message ?? 'Could not complete action.', 'err');
     } finally {
@@ -319,7 +376,10 @@ export default function App() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Action failed.');
       setWorkspace(json.workspace);
-      showToast(json.rule?.reason || 'Follow-up updated.');
+      showToast(
+        json.deliveryMessage || json.rule?.reason || 'Follow-up updated.',
+        json.deliveryStatus === 'failed' ? 'err' : 'ok'
+      );
     } catch (err) {
       showToast((err as Error)?.message ?? 'Follow-up action failed.', 'err');
     }
@@ -331,7 +391,16 @@ export default function App() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Scheduler failed.');
       setWorkspace(json.workspace);
-      showToast(`Scheduler tick: ${json.sent} sent, ${json.stopped} stopped by rules.`);
+      const parts = [
+        `${json.sent} sent`,
+        json.queued ? `${json.queued} queued` : null,
+        json.failed ? `${json.failed} failed` : null,
+        `${json.stopped} stopped`,
+      ].filter(Boolean);
+      showToast(
+        `Scheduler tick: ${parts.join(', ')}${json.promoted ? ` (${json.promoted} moved to due)` : ''}.`,
+        json.failed ? 'err' : 'ok'
+      );
     } catch (err) {
       showToast((err as Error)?.message ?? 'Scheduler tick failed.', 'err');
     }
@@ -402,9 +471,27 @@ export default function App() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Evaluation failed.');
       setWorkspace(json.workspace);
-      showToast(`60-enquiry evaluation complete: ${json.report.groundedAnswerRate}% grounded.`);
+      showToast(`Deterministic 60-enquiry benchmark complete: ${json.report.groundedAnswerRate}% grounded.`);
     } catch (err) {
       showToast((err as Error)?.message ?? 'Evaluation failed.', 'err');
+    }
+  }
+
+  async function handleRunLiveEvaluation() {
+    try {
+      const res = await authFetch('/api/evaluations/run-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 12 }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Live Gemini evaluation failed.');
+      setWorkspace(json.workspace);
+      showToast(
+        `Live Gemini eval (${json.report.totalScenarios} cases): ${json.report.classificationAccuracy}% classification, avg ${json.report.avgLatencyMs ?? 0}ms.`
+      );
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Live Gemini evaluation failed.', 'err');
     }
   }
 
@@ -499,6 +586,28 @@ export default function App() {
     }
   }
 
+  async function handleEnforceRetention() {
+    try {
+      const res = await authFetch('/api/retention/enforce', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Retention sweep failed.');
+      setWorkspace(json.workspace);
+      const s = json.sweep;
+      const total =
+        (s?.enquiriesDeleted ?? 0) +
+        (s?.followUpsDeleted ?? 0) +
+        (s?.consultationsDeleted ?? 0) +
+        (s?.clientsDeleted ?? 0);
+      showToast(
+        total > 0
+          ? `Retention sweep (${s.retentionDays}d): removed ${total} expired operational record(s).`
+          : `Retention check complete (${s.retentionDays}d window): no expired records found.`
+      );
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Retention sweep failed.', 'err');
+    }
+  }
+
   async function handlePurgeData() {
     try {
       const res = await authFetch('/api/data/purge', { method: 'POST' });
@@ -511,8 +620,12 @@ export default function App() {
     }
   }
 
-  if (pathname === '/enquire' || pathname === '/enquire/') {
-    return <PublicEnquiryPage onGoToPortal={() => navigatePath('/')} />;
+  if (isPublicEnquirePath(pathname)) {
+    return (
+      <PublicEnquiryPage
+        onGoToPortal={() => navigatePath(authToken && workspace ? VIEW_TO_PATH[activeView] : '/login')}
+      />
+    );
   }
 
   if (loading) {
@@ -713,6 +826,7 @@ export default function App() {
             workspace={workspace}
             initialTab={viewFilter}
             onRunEvaluation={handleRunEvaluation}
+            onRunLiveEvaluation={handleRunLiveEvaluation}
           />
         )}
         {activeView === 'reports' && (
@@ -726,6 +840,7 @@ export default function App() {
             workspace={workspace}
             onSaveSettings={handleSaveSettings}
             onExportData={handleExportData}
+            onEnforceRetention={handleEnforceRetention}
             onPurgeData={handlePurgeData}
             onCreateUser={handleCreateUser}
             onDeleteUser={handleDeleteUser}

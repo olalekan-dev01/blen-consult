@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 
 const SCRYPT_KEYLEN = 64;
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');

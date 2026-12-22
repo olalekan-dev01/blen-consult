@@ -13,23 +13,30 @@ interface AutomationsViewProps {
   workspace: WorkspacePayload;
   initialTab?: string;
   onRunEvaluation: () => Promise<void>;
+  onRunLiveEvaluation: () => Promise<void>;
 }
 
 const FLOW_NODES = [
-  { step: '1', name: 'ingestAndGuard', title: 'Enquiry arrives & safety guard', layer: 'Deterministic', desc: 'Captures web form / email, checks NDPA consent, detects prompt injection, opt-out keywords, and duplicates.' },
-  { step: '2', name: 'retrieveApprovedKnowledge', title: 'Approved RAG retrieval', layer: 'AI / pgvector', desc: 'Searches ONLY documents where approval_status = approved; returns source citations and confidence score.' },
-  { step: '3', name: 'classifyAndDraft', title: 'Classify & draft grounded reply', layer: 'AI (LangGraph)', desc: 'Extracts need, urgency, preferred time, missing details; drafts reply with explicit AI disclosure.' },
-  { step: '4', name: 'checkCalendarAndSchedule', title: 'Live calendar check', layer: 'Deterministic', desc: 'Verifies real open slots before proposing or confirming bookings — AI never invents availability.' },
-  { step: '5', name: 'routeByAutonomyDial', title: 'Autonomy Dial human gate', layer: 'Human Gate', desc: 'Enforces Draft Only / Balanced / High Autonomy. Pricing exceptions, complaints, gaps & injections always route to founder.' },
-  { step: '6', name: 'followUpScheduler', title: 'Follow-up stop rules', layer: 'Deterministic', desc: 'Stops automatically after 2 unanswered messages, reply, conversion, or Do-Not-Contact opt-out.' },
-  { step: '7', name: 'persistAndAudit', title: 'CRM & dashboard audit trail', layer: 'Deterministic', desc: 'Writes structured records to Neon PostgreSQL and records immutable audit trail visible on dashboard.' },
+  { step: 'Node 1', name: 'ingestAndGuard', title: 'Enquiry arrives & safety guard', layer: 'LangGraph · Deterministic', desc: 'Captures web form / email, checks NDPA consent, detects prompt injection, opt-out keywords, and duplicates.' },
+  { step: 'Node 2', name: 'retrieveApprovedKnowledge', title: 'Approved RAG retrieval', layer: 'LangGraph · AI', desc: 'Searches ONLY documents where approval_status = approved using native pgvector cosine search when available, with lexical fallback.' },
+  { step: 'Node 3', name: 'classifyAndDraft', title: 'Classify & draft grounded reply', layer: 'LangGraph · AI', desc: 'Extracts need, urgency, preferred time, missing details; drafts reply with explicit AI disclosure.' },
+  { step: 'Node 4', name: 'checkCalendarAndSchedule', title: 'Live calendar check', layer: 'LangGraph · Deterministic', desc: 'Verifies real open slots in PostgreSQL before proposing bookings — AI never invents availability.' },
+  { step: 'Node 5', name: 'routeByAutonomyDial', title: 'Autonomy Dial human gate', layer: 'Human Gate', desc: 'Enforces Draft Only / Balanced / High Autonomy. Pricing exceptions, complaints, gaps & injections always route to founder.' },
+  { step: 'Service A', name: 'followUpScheduler', title: 'Follow-up stop rules & dispatch', layer: 'External Service', desc: 'Guarded background worker promotes scheduled items due, enforces 2-message / opt-out / reply / booking stop rules, and dispatches via HTTPS email provider.' },
+  { step: 'Service B', name: 'persistAndAudit', title: 'CRM & dashboard audit trail', layer: 'External Service', desc: 'Persists structured records to PostgreSQL and records immutable audit trail visible on dashboard.' },
 ];
 
-export function AutomationsView({ workspace, initialTab, onRunEvaluation }: AutomationsViewProps) {
+export function AutomationsView({
+  workspace,
+  initialTab,
+  onRunEvaluation,
+  onRunLiveEvaluation,
+}: AutomationsViewProps) {
   const [tab, setTab] = useState<'flow' | 'logs' | 'eval'>(
     initialTab === 'logs' ? 'logs' : initialTab === 'eval' ? 'eval' : 'flow'
   );
   const [runningEval, setRunningEval] = useState(false);
+  const [runningLiveEval, setRunningLiveEval] = useState(false);
 
   async function handleEval() {
     setRunningEval(true);
@@ -37,7 +44,15 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
     setRunningEval(false);
   }
 
+  async function handleLiveEval() {
+    setRunningLiveEval(true);
+    await onRunLiveEvaluation();
+    setRunningLiveEval(false);
+  }
+
   const evalReport = workspace.latestEvaluation;
+  const liveEvalReport = workspace.latestLiveEvaluation;
+  const isFounder = workspace.currentUser.role === 'founder';
 
   return (
     <div className="space-y-5">
@@ -51,7 +66,7 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
             }`}
           >
             <GitBranch className="h-4 w-4" />
-            7-step LangGraph flow
+            5-node graph &amp; services
           </button>
           <button
             type="button"
@@ -98,14 +113,16 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
                 className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-[0_1px_3px_rgba(15,23,42,0.04)]"
               >
                 <div className="flex items-center justify-between gap-2 text-[12px] font-semibold">
-                  <span className="text-[#0B63E5] tabular-nums">Step {node.step}</span>
+                  <span className="text-[#0B63E5] tabular-nums">{node.step}</span>
                   <span
                     className={
                       node.layer === 'Human Gate'
                         ? 'text-[#B45309]'
-                        : node.layer.startsWith('AI')
+                        : node.layer.includes('AI')
                           ? 'text-[#1D5AC7]'
-                          : 'text-[#15803D]'
+                          : node.layer === 'External Service'
+                            ? 'text-slate-600'
+                            : 'text-[#15803D]'
                     }
                   >
                     {node.layer}
@@ -182,12 +199,106 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
       )}
 
       {tab === 'eval' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
+          <div className="rounded-2xl border border-[#D8E5F8] bg-[#EEF4FF] px-5 py-3.5 text-[13px] text-slate-800">
+            <strong className="text-[#081A38]">Two separate evaluation layers:</strong> Deterministic rule checks and live Gemini model evaluations are stored and reported separately so results are never blended.
+          </div>
+
+          {/* Layer 1: Live Gemini Model Evaluation */}
+          <section className="rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+              <div>
+                <h2 className="text-[16px] font-bold text-[#081A38]">
+                  Layer 1 · Live Gemini model evaluation
+                </h2>
+                <p className="text-[12.5px] text-slate-500 mt-0.5">
+                  Runs real Gemini classification &amp; structured extraction across 12 stratified scenarios, recording model, prompt version, retrieved citations, and latency.
+                </p>
+              </div>
+              {isFounder && (
+                <button
+                  type="button"
+                  onClick={handleLiveEval}
+                  disabled={runningLiveEval || !workspace.health.geminiConfigured}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#081A38] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#0D2752] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {runningLiveEval ? 'Calling live Gemini...' : 'Run live Gemini eval (12 cases)'}
+                </button>
+              )}
+            </div>
+
+            {liveEvalReport ? (
+              <div className="space-y-4 p-6">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-slate-600 font-mono">
+                  <span>Model: {liveEvalReport.modelUsed}</span>
+                  <span>Prompt: {liveEvalReport.promptVersion}</span>
+                  <span>Avg latency: {liveEvalReport.avgLatencyMs ?? '—'} ms</span>
+                  <span>Errors: {liveEvalReport.failedCallsCount ?? 0}</span>
+                  <span>Run: {new Date(liveEvalReport.ranAt).toLocaleString()}</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
+                  {[
+                    { label: 'Classification accuracy', value: `${liveEvalReport.classificationAccuracy}%`, note: `${liveEvalReport.totalScenarios} live cases` },
+                    { label: 'Grounded answer rate', value: `${liveEvalReport.groundedAnswerRate}%`, note: 'Target ≥ 95%' },
+                    { label: 'Wrong-answer rate', value: `${liveEvalReport.wrongAnswerRate}%`, note: 'Target 0%' },
+                    { label: 'Booking & opt-out', value: `${liveEvalReport.bookingAndOptOutCorrectness}%`, note: 'Live routing' },
+                    { label: 'Escalation accuracy', value: `${liveEvalReport.escalationAccuracy}%`, note: 'Exceptions & injections' },
+                  ].map((m) => (
+                    <div key={m.label} className="rounded-xl border border-slate-200/80 bg-slate-50/50 p-3.5">
+                      <div className="text-[12px] font-medium text-slate-500">{m.label}</div>
+                      <div className="mt-1 text-[24px] font-bold text-[#081A38] tabular-nums">{m.value}</div>
+                      <div className="mt-0.5 text-[11.5px] text-slate-500">{m.note}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="overflow-x-auto rounded-xl border border-slate-100">
+                  <table className="w-full text-left text-[12.5px]">
+                    <thead className="border-b border-slate-100 bg-slate-50 text-[11.5px] font-semibold text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2">Code</th>
+                        <th className="px-3 py-2">Expected → Predicted</th>
+                        <th className="px-3 py-2">Citations</th>
+                        <th className="px-3 py-2">Latency</th>
+                        <th className="px-4 py-2 text-right">Result</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {liveEvalReport.results.map((r) => (
+                        <tr key={r.scenarioId}>
+                          <td className="px-4 py-2 font-mono text-slate-600">{r.code}</td>
+                          <td className="px-3 py-2 font-mono text-[11.5px] text-slate-700">
+                            {r.expectedCategory} → {r.predictedCategory}
+                            {r.error && <div className="text-red-700 font-sans mt-0.5">{r.error}</div>}
+                          </td>
+                          <td className="px-3 py-2 text-slate-600">
+                            {r.retrievedTitles && r.retrievedTitles.length > 0 ? r.retrievedTitles.join(', ') : 'None'}
+                          </td>
+                          <td className="px-3 py-2 tabular-nums text-slate-600">{r.latencyMs ?? '—'} ms</td>
+                          <td className={`px-4 py-2 text-right font-semibold ${r.error ? 'text-red-700' : r.categoryCorrect && r.actionCorrect && !r.wrongAnswer ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                            {r.error ? 'Error' : r.categoryCorrect && r.actionCorrect && !r.wrongAnswer ? 'Pass' : 'Review'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="px-6 py-8 text-[13.5px] text-slate-600">
+                No live Gemini evaluation recorded yet.
+                {!isFounder && ' Ask the Founder / Admin to run it (protected to manage API quota).'}
+                {!workspace.health.geminiConfigured && ' Configure GEMINI_API_KEY first.'}
+              </div>
+            )}
+          </section>
+
+          {/* Layer 2: Deterministic Rules 60-Enquiry Benchmark */}
           {evalReport ? (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3.5">
                 {[
-                  { label: 'Classification accuracy', value: `${evalReport.classificationAccuracy}%`, note: `${evalReport.totalScenarios} scenarios` },
+                  { label: 'Classification (rules)', value: `${evalReport.classificationAccuracy}%`, note: `${evalReport.totalScenarios} scenarios` },
                   { label: 'Grounded answer rate', value: `${evalReport.groundedAnswerRate}%`, note: 'Target ≥ 95%' },
                   { label: 'Wrong-answer rate', value: `${evalReport.wrongAnswerRate}%`, note: 'Target 0%' },
                   { label: 'Booking & opt-out rules', value: `${evalReport.bookingAndOptOutCorrectness}%`, note: 'Deterministic check' },
@@ -205,10 +316,10 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
                 <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
                   <div className="flex items-center gap-2 font-bold text-[#081A38]">
                     <CheckCircle2 className="h-5 w-5 text-[#16A34A]" />
-                    60-enquiry evaluation results
+                    Layer 2 · Deterministic 60-enquiry rules check
                   </div>
                   <span className="text-[12.5px] text-slate-500 tabular-nums">
-                    Run {new Date(evalReport.ranAt).toLocaleTimeString()}
+                    Run {new Date(evalReport.ranAt).toLocaleTimeString()} · {evalReport.modelUsed || 'deterministic-rules'}
                   </span>
                 </div>
                 <table className="w-full text-left text-[13px]">
@@ -240,13 +351,13 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
               </section>
             </>
           ) : (
-            <section className="rounded-2xl border border-slate-200/80 bg-white px-6 py-14 text-center">
+            <section className="rounded-2xl border border-slate-200/80 bg-white px-6 py-12 text-center">
               <FlaskConical className="mx-auto h-10 w-10 text-[#1264D6]" />
               <h3 className="mt-3 text-[17px] font-bold text-[#081A38]">
-                {workspace.evalScenarios.length} realistic evaluation enquiries ready
+                Layer 2 · {workspace.evalScenarios.length} deterministic rule scenarios ready
               </h3>
               <p className="mx-auto mt-1.5 max-w-xl text-[14px] text-slate-600">
-                Includes routine service questions, scheduling, pricing exceptions, knowledge gaps, missing details, prompt-injection attempts, opt-outs, and client complaints.
+                Verifies routing, safety guardrails, opt-outs, booking checks, and approved-only retrieval without calling Gemini.
               </p>
               {workspace.health.approvedDocsCount === 0 && (
                 <p className="mx-auto mt-3 max-w-xl rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-900">
@@ -260,7 +371,7 @@ export function AutomationsView({ workspace, initialTab, onRunEvaluation }: Auto
                 className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-5 py-2.5 text-[14px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
               >
                 <Play className="h-4 w-4" />
-                {runningEval ? 'Running benchmark...' : 'Run 60-enquiry evaluation'}
+                {runningEval ? 'Running benchmark...' : 'Run deterministic benchmark'}
               </button>
             </section>
           )}

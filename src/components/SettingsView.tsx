@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Clock,
   Database,
   Download,
   Save,
@@ -15,6 +16,7 @@ interface SettingsViewProps {
   workspace: WorkspacePayload;
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onExportData: () => Promise<void>;
+  onEnforceRetention: () => Promise<void>;
   onPurgeData: () => Promise<void>;
   onCreateUser: (payload: {
     fullName: string;
@@ -47,6 +49,7 @@ export function SettingsView({
   workspace,
   onSaveSettings,
   onExportData,
+  onEnforceRetention,
   onPurgeData,
   onCreateUser,
   onDeleteUser,
@@ -59,6 +62,7 @@ export function SettingsView({
   const [aiDisclosureText, setAiDisclosureText] = useState(settings.aiDisclosureText);
   const [dataRetentionDays, setDataRetentionDays] = useState(String(settings.dataRetentionDays));
   const [saving, setSaving] = useState(false);
+  const [sweeping, setSweeping] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
 
   // Team & Access form (Founder only)
@@ -354,7 +358,13 @@ export function SettingsView({
             </div>
             <div className="flex justify-between py-2.5">
               <dt className="text-slate-600">Orchestration engine</dt>
-              <dd className="font-semibold text-[#081A38]">@langchain/langgraph (7-step graph)</dd>
+              <dd className="font-semibold text-[#081A38]">@langchain/langgraph (5 nodes + 2 services)</dd>
+            </div>
+            <div className="flex justify-between py-2.5">
+              <dt className="text-slate-600">Outbound email (HTTPS API)</dt>
+              <dd className="font-semibold text-[#081A38]">
+                {health.emailConfigured ? 'Configured (server-side)' : 'Not configured (holds replies as queued)'}
+              </dd>
             </div>
             <div className="flex justify-between py-2.5">
               <dt className="text-slate-600">Gemini server integration</dt>
@@ -379,6 +389,19 @@ export function SettingsView({
               >
                 <Download className="h-4 w-4" />
                 Export records (JSON)
+              </button>
+              <button
+                type="button"
+                disabled={sweeping}
+                onClick={async () => {
+                  setSweeping(true);
+                  await onEnforceRetention();
+                  setSweeping(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-[13.5px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Clock className="h-4 w-4" />
+                {sweeping ? 'Checking retention...' : 'Run retention sweep'}
               </button>
               <button
                 type="button"
