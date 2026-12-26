@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BarChart3, CheckCircle2, Save } from 'lucide-react';
+import { BarChart3, CheckCircle2, Download, Printer, Save } from 'lucide-react';
 import type { BaselineMetrics, WorkspacePayload } from '../types';
 
 interface ReportsViewProps {
@@ -11,8 +11,13 @@ function fmtPct(value: number | null): string {
   return value === null ? '—' : `${value}%`;
 }
 
+function csvCell(value: string | number | null | undefined): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  return `"${raw.replace(/"/g, '""')}"`;
+}
+
 export function ReportsView({ workspace, onSaveBaseline }: ReportsViewProps) {
-  const { metrics, baseline, currentUser } = workspace;
+  const { metrics, baseline, currentUser, latestEvaluation, latestLiveEvaluation } = workspace;
   const isFounder = currentUser.role === 'founder';
 
   const [adminHours, setAdminHours] = useState(
@@ -42,8 +47,92 @@ export function ReportsView({ workspace, onSaveBaseline }: ReportsViewProps) {
     setSaving(false);
   }
 
+  function handleDownloadCsv() {
+    const rows: Array<Array<string | number | null | undefined>> = [
+      ['Section', 'Metric', 'Current Value', 'Baseline', 'Target', 'Notes'],
+      ['Priority KPI', 'First replies <= 5 min', fmtPct(metrics.reports.pctRepliesUnder5Min), baseline.pctRepliesUnder5Min !== null ? `${baseline.pctRepliesUnder5Min}%` : 'Pending', '>= 90%', metrics.reports.medianFirstResponseMinutes !== null ? `Median ${metrics.reports.medianFirstResponseMinutes} min` : 'No replies yet'],
+      ['Priority KPI', 'Automated bookings', fmtPct(metrics.reports.pctBookingsWithoutManualSteps), baseline.pctBookingsWithoutManualSteps !== null ? `${baseline.pctBookingsWithoutManualSteps}%` : 'Pending', '>= 70%', `${workspace.consultations.length} total consultation(s)`],
+      ['Priority KPI', 'Founder admin baseline (hrs/wk)', baseline.founderAdminHoursPerWeek ?? '—', baseline.validatedWithFounder ? 'Validated' : 'Pending', '>= 50% less', baseline.notes],
+      ['Priority KPI', 'KB-grounded answers', fmtPct(metrics.reports.kbSupportedAnswerPct), baseline.kbAnswerAccuracyPct !== null ? `${baseline.kbAnswerAccuracyPct}%` : '60-enquiry benchmark', '>= 95%', `${workspace.health.approvedDocsCount} approved docs indexed`],
+      ['Operational', 'Follow-up completion rate', fmtPct(metrics.reports.followUpCompletionPct), '', '', ''],
+      ['Operational', 'Lead-to-consultation conversion', fmtPct(metrics.reports.leadConversionPct), '', '', ''],
+      ['Operational', 'Record completeness rate', fmtPct(metrics.reports.recordCompletenessPct), '', '', ''],
+      ['Operational', 'Workflow success rate', fmtPct(metrics.reports.workflowSuccessPct), '', '', ''],
+      ['Operational', 'Human escalation rate', fmtPct(metrics.reports.humanEscalationPct), '', '', ''],
+      ['Operational', 'Opt-out compliance rate', fmtPct(metrics.reports.optOutCompliancePct), '', '', ''],
+    ];
+
+    if (latestEvaluation) {
+      rows.push(
+        ['Deterministic Benchmark', 'Classification accuracy', `${latestEvaluation.classificationAccuracy}%`, '', '', `${latestEvaluation.totalScenarios} scenarios (${latestEvaluation.ranAt})`],
+        ['Deterministic Benchmark', 'Grounded answer rate', `${latestEvaluation.groundedAnswerRate}%`, '', '>= 95%', ''],
+        ['Deterministic Benchmark', 'Wrong-answer rate', `${latestEvaluation.wrongAnswerRate}%`, '', '0%', ''],
+        ['Deterministic Benchmark', 'Booking & opt-out rules', `${latestEvaluation.bookingAndOptOutCorrectness}%`, '', '100%', ''],
+        ['Deterministic Benchmark', 'Escalation accuracy', `${latestEvaluation.escalationAccuracy}%`, '', '100%', '']
+      );
+    }
+
+    if (latestLiveEvaluation) {
+      rows.push(
+        ['Live Gemini Evaluation', 'Classification accuracy', `${latestLiveEvaluation.classificationAccuracy}%`, '', '', `${latestLiveEvaluation.totalScenarios} cases · ${latestLiveEvaluation.modelUsed || 'gemini'}`],
+        ['Live Gemini Evaluation', 'Grounded answer rate', `${latestLiveEvaluation.groundedAnswerRate}%`, '', '', '']
+      );
+    }
+
+    const csv = rows.map((r) => r.map(csvCell).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `blen-consult-atf-report-${workspace.settings.businessDate}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function handlePrintReport() {
+    window.print();
+  }
+
   return (
     <div className="space-y-5">
+      {/* Executive export bar (hidden when printing) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-5 py-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.04)] print:hidden">
+        <div>
+          <div className="text-[14px] font-bold text-[#081A38]">ATF executive report exports</div>
+          <div className="text-[12.5px] text-slate-500">
+            Export live KPIs, baselines, and latest benchmark results as CSV or printable PDF summary.
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadCsv}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-[13px] font-semibold text-slate-800 hover:bg-slate-50"
+          >
+            <Download className="h-4 w-4" />
+            Download CSV
+          </button>
+          <button
+            type="button"
+            onClick={handlePrintReport}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-3.5 py-2 text-[13px] font-semibold text-white hover:bg-[#0952BF]"
+          >
+            <Printer className="h-4 w-4" />
+            Print / Save PDF
+          </button>
+        </div>
+      </div>
+
+      {/* Print-only executive header */}
+      <div className="hidden print:block border-b border-slate-300 pb-3 mb-4">
+        <h1 className="text-[22px] font-bold text-[#081A38]">BLEN Consult — ATF Executive Operations Report</h1>
+        <p className="text-[12px] text-slate-600 mt-1">
+          Generated {workspace.settings.businessDate} · Database: {workspace.health.databaseMode} · Approved KB docs: {workspace.health.approvedDocsCount} · Enquiries: {workspace.enquiries.length} · Consultations: {workspace.consultations.length}
+        </p>
+      </div>
+
       {/* 4 Priority Indicators from Proposal Section 15 (Zero-Mock: show — until real data exists) */}
       <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         {[
@@ -202,7 +291,7 @@ export function ReportsView({ workspace, onSaveBaseline }: ReportsViewProps) {
               <button
                 type="submit"
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50 print:hidden"
               >
                 <Save className="h-4 w-4" />
                 {saving ? 'Saving...' : 'Save baseline'}
@@ -234,6 +323,17 @@ export function ReportsView({ workspace, onSaveBaseline }: ReportsViewProps) {
               </div>
             ))}
           </dl>
+          {latestEvaluation && (
+            <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-[12.5px] text-slate-700">
+              <div className="font-semibold text-[#081A38]">Latest 60-enquiry deterministic benchmark</div>
+              <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+                <span>Classification: <strong>{latestEvaluation.classificationAccuracy}%</strong></span>
+                <span>Grounded: <strong>{latestEvaluation.groundedAnswerRate}%</strong></span>
+                <span>Wrong-answer: <strong>{latestEvaluation.wrongAnswerRate}%</strong></span>
+                <span>Escalation: <strong>{latestEvaluation.escalationAccuracy}%</strong></span>
+              </div>
+            </div>
+          )}
         </section>
       </div>
     </div>

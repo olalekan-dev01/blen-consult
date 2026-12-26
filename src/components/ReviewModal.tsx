@@ -43,6 +43,7 @@ export function ReviewModal({
   if (!enquiry) return null;
 
   const isTakeover = initialMode === 'takeover';
+  const isUncertainDelivery = enquiry.status === 'delivery_uncertain';
 
   return (
     <div
@@ -93,7 +94,19 @@ export function ReviewModal({
             </div>
           )}
 
-          {enquiry.deliveryError && (
+          {isUncertainDelivery && (
+            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] text-amber-950">
+              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" />
+              <div>
+                <div className="font-semibold">Uncertain email delivery — blind resend blocked</div>
+                <p className="mt-0.5 text-amber-900">
+                  The last send timed out or returned a provider server error. Check email provider logs and reconcile this item in Follow-ups before approving another send.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {enquiry.deliveryError && !isUncertainDelivery && (
             <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-900">
               <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600 mt-0.5" />
               <div>
@@ -213,7 +226,12 @@ export function ReviewModal({
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || isUncertainDelivery}
+              title={
+                isUncertainDelivery
+                  ? 'Verify provider logs and reconcile this message in Follow-ups first.'
+                  : undefined
+              }
               onClick={() => onSubmit('approve_send', replyText)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-4 py-2 text-[13.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
             >

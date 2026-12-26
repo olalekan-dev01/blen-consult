@@ -42,3 +42,49 @@ jobs:
 
       - name: Build production frontend and server bundle
         run: npm run build
+
+  postgres-integration:
+    name: PostgreSQL + pgvector Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: blen_test
+          POSTGRES_PASSWORD: blen_test_password
+          POSTGRES_DB: blen_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U blen_test -d blen_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Run PostgreSQL + pgvector integration tests
+        env:
+          DATABASE_URL: postgresql://blen_test:blen_test_password@localhost:5432/blen_test
+          ALLOW_DESTRUCTIVE_PG_TESTS: 'true'
+          GEMINI_API_KEY: ''
+          EMAIL_API_KEY: ''
+          EMAIL_FROM_ADDRESS: ''
+          SCHEDULER_ENABLED: 'false'
+        run: npx tsx --test server/postgres.integration.test.ts
+

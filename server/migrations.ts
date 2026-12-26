@@ -306,6 +306,39 @@ const MIGRATIONS: MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: '007_followup_claims_and_outbox_reconciliation',
+    description: 'Add follow_ups claim columns and outbound_messages suppressed status plus reconciliation metadata',
+    up: async (db) => {
+      await db.query(`
+        ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS claim_token TEXT;
+        ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS claim_expires_at TIMESTAMPTZ;
+
+        DO $$
+        DECLARE r RECORD;
+        BEGIN
+          FOR r IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON c.conrelid = t.oid
+            WHERE t.relname = 'outbound_messages'
+              AND c.contype = 'c'
+              AND pg_get_constraintdef(c.oid) LIKE '%status%'
+          LOOP
+            EXECUTE 'ALTER TABLE outbound_messages DROP CONSTRAINT ' || quote_ident(r.conname);
+          END LOOP;
+        END $$;
+
+        ALTER TABLE outbound_messages
+          ADD CONSTRAINT outbound_messages_status_check
+          CHECK (status IN ('pending', 'sending', 'accepted_by_provider', 'not_configured', 'failed', 'uncertain', 'suppressed'));
+
+        ALTER TABLE outbound_messages ADD COLUMN IF NOT EXISTS reconciled_by TEXT;
+        ALTER TABLE outbound_messages ADD COLUMN IF NOT EXISTS reconciled_at TIMESTAMPTZ;
+        ALTER TABLE outbound_messages ADD COLUMN IF NOT EXISTS reconciliation_note TEXT;
+      `);
+    },
+  },
 ];
 
 export async function runDatabaseMigrations(

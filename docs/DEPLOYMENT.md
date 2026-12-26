@@ -56,7 +56,9 @@ npm run lint    # Strict TypeScript check (tsc --noEmit)
 npm run build   # Builds Vite SPA into dist/ and bundles Express server into server.js
 ```
 
-Continuous integration runs automatically on `push` / `pull_request` to `main` via `.github/workflows/ci.yml` (`oven-sh/setup-bun@v2` pinned to `bun-version: 1.4.5` + `actions/setup-node@v4`, executing `bun install --frozen-lockfile`, `npm run lint`, `npm run test`, and `npm run build`).
+Continuous integration runs automatically on `push` / `pull_request` to `main` via `.github/workflows/ci.yml` (`oven-sh/setup-bun@v2` pinned to `bun-version: 1.4.5` + `actions/setup-node@v4`), running:
+- `verify`: `bun install --frozen-lockfile`, `npm run lint`, `npm run test`, and `npm run build`
+- `postgres-integration`: real `pgvector/pgvector:pg16` service container running `npx tsx --test server/postgres.integration.test.ts` (strictly guarded by `ALLOW_DESTRUCTIVE_PG_TESTS=true` so it skips unless explicitly pointed at a disposable test database)
 
 ## 5. Production Build & Start
 
@@ -84,7 +86,8 @@ Expected response when Neon and Gemini are configured:
     "003_evaluation_modes",
     "004_pgvector_knowledge_embeddings",
     "005_outbound_messages_outbox",
-    "006_security_integrity_hardening"
+    "006_security_integrity_hardening",
+    "007_followup_claims_and_outbox_reconciliation"
   ],
   "geminiConfigured": true,
   "workflowEngine": "langgraph_ready",

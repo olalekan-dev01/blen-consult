@@ -31,6 +31,7 @@ export type EnquiryStatus =
   | 'approved_sent'
   | 'approved_queued'
   | 'delivery_failed'
+  | 'delivery_uncertain'
   | 'taken_over'
   | 'rejected'
   | 'duplicate';
@@ -134,11 +135,13 @@ export interface FollowUpRecord {
   dueDate: string; // YYYY-MM-DD
   unansweredCount: number;
   maxAttempts: number; // Always 2 per proposal Figure 2
-  status: 'due' | 'scheduled' | 'sent' | 'stopped_replied' | 'stopped_converted' | 'stopped_optout' | 'stopped_max_attempts';
+  status: 'due' | 'scheduled' | 'sending' | 'sent' | 'stopped_replied' | 'stopped_converted' | 'stopped_optout' | 'stopped_max_attempts';
   lastSentAt?: string;
   stopReason?: string;
   deliveryProviderId?: string;
   deliveryError?: string;
+  claimToken?: string;
+  claimExpiresAt?: string;
   createdAt: string;
 }
 
@@ -168,12 +171,15 @@ export interface OutboundMessageRecord {
   subject: string;
   bodyText: string;
   senderName: string;
-  status: 'pending' | 'sending' | 'accepted_by_provider' | 'not_configured' | 'failed' | 'uncertain';
+  status: 'pending' | 'sending' | 'accepted_by_provider' | 'not_configured' | 'failed' | 'uncertain' | 'suppressed';
   providerId?: string;
   error?: string;
   attempts: number;
   leaseExpiresAt?: string;
   claimedBy?: string;
+  reconciledBy?: string;
+  reconciledAt?: string;
+  reconciliationNote?: string;
   createdAt: string;
   updatedAt: string;
   acceptedAt?: string;
@@ -203,7 +209,7 @@ export interface WorkflowRunRecord {
   threadId: string;
   enquiryId?: string;
   label: string;
-  outcome: 'auto_handled' | 'approved_queued' | 'delivery_failed' | 'needs_review' | 'escalated' | 'blocked_injection' | 'opted_out' | 'booked' | 'error';
+  outcome: 'auto_handled' | 'approved_queued' | 'delivery_failed' | 'delivery_uncertain' | 'needs_review' | 'escalated' | 'blocked_injection' | 'opted_out' | 'booked' | 'error';
   autonomyLevel: AutonomyLevel;
   confidence: number;
   steps: WorkflowNodeStep[];
@@ -350,6 +356,7 @@ export interface WorkspacePayload {
   enquiries: EnquiryRecord[];
   consultations: ConsultationRecord[];
   followUps: FollowUpRecord[];
+  outboundMessages?: OutboundMessageRecord[];
   knowledgeDocs: KnowledgeDoc[];
   workflowRuns: WorkflowRunRecord[];
   auditEvents: AuditEvent[];

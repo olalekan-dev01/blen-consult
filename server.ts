@@ -16,29 +16,35 @@ import {
   addAuditEvent,
   bookConsultationTransactional,
   checkAndConsumeRateLimit,
+  claimFollowUpForDispatch,
   countUsers,
   createInitialFounder,
   createSession,
   createUser,
+  deleteKnowledgeDoc,
   deleteSession,
   deleteUserById,
   enforceDataRetention,
+  finalizeFollowUpDispatch,
   findUserByEmail,
   getDatabaseStatus,
   getUserBySessionHash,
   initDatabase,
-  insertEnquiry,
   insertEvaluationRun,
-  insertFollowUp,
-  insertWorkflowRun,
+  listOutboundMessages,
   listUsers,
   loadWorkspaceData,
+  markConsultationReminderSent,
+  markFollowUpRepliedTransactional,
+  optOutClientTransactional,
+  persistEnquiryWithOptionalOutbox,
   purgePartnerData,
+  reconcileOutboundMessage,
   recordInboundReply,
+  rescheduleConsultationTransactional,
   saveBaseline,
   saveSettings,
   stopOpenFollowUpsForClient,
-  tryRunWithSchedulerLock,
   updateConsultationStatus,
   updateEnquiry,
   updateFollowUp,
@@ -67,11 +73,13 @@ import {
   computeDashboardMetrics,
   evaluateFollowUpRule,
   getAvailableSlotsForDate,
+  getBusinessDateInWAT,
   isPermittedBusinessSlot,
   isValidCalendarDate,
   resolveAllowedAccessLevels,
   retrieveApprovedDocs,
   verifyDraftClaimsAgainstCitations,
+  verifyOperationalClaimsAgainstSnapshot,
 } from './src/lib/domain';
 import type {
   AssistantReply,
@@ -359,6 +367,7 @@ async function buildWorkspacePayload(currentUser: AuthUser): Promise<WorkspacePa
     knowledgeDocs: visibleDocs.map(({ embedding: _emb, ...rest }) => rest),
     workflowRuns: data.workflowRuns,
     auditEvents: isFounder ? data.auditEvents : [],
+    outboundMessages: isFounder ? await listOutboundMessages(50) : [],
     evalScenarios: isFounder ? EVALUATION_SCENARIOS : [],
     latestEvaluation: isFounder ? data.latestEvaluation : null,
     latestLiveEvaluation: isFounder ? data.latestLiveEvaluation : null,
@@ -407,43 +416,52 @@ async function handleEnquirySubmission(
     !result.isDuplicate &&
     !result.optedOutClientId;
 
-  // Persist records and outbox intent BEFORE network email send so DB errors never orphan outbound messages
+  // Persist client, enquiry, workflow run, optional follow-up, and pending outbox intent in ONE DB transaction
   if (eligibleAutoReply) {
     result.enquiry.status = 'approved_queued';
     result.enquiry.finalReply = result.enquiry.draftReply;
     result.workflowRun.outcome = 'approved_queued';
   }
 
-  await upsertClient(result.client);
-  await insertEnquiry(result.enquiry);
-  await insertWorkflowRun(result.workflowRun);
+  const bookingFollowUp =
+    !result.optedOutClientId && result.enquiry.category === 'consultation_booking' && eligibleAutoReply
+      ? {
+          id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          clientId: result.client.id,
+          clientName: result.client.name,
+          clientEmail: result.client.email,
+          enquiryId: result.enquiry.id,
+          subject: `Follow-up on consultation slots for ${result.client.name}`,
+          draftMessage: `Hi ${result.client.name}, checking in on the open consultation slots we shared. Let us know which time suits you best.`,
+          dueDate: data.settings.businessDate,
+          unansweredCount: 0,
+          maxAttempts: 2,
+          status: 'scheduled' as const,
+          createdAt: new Date().toISOString(),
+        }
+      : undefined;
 
-  if (result.optedOutClientId) {
-    await stopOpenFollowUpsForClient(
-      result.optedOutClientId,
-      'stopped_optout',
-      'Contact opted out. Automated outreach permanently stopped.'
-    );
-  } else if (result.enquiry.category === 'consultation_booking' && eligibleAutoReply) {
-    await insertFollowUp({
-      id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      clientId: result.client.id,
-      clientName: result.client.name,
-      clientEmail: result.client.email,
-      enquiryId: result.enquiry.id,
-      subject: `Follow-up on consultation slots for ${result.client.name}`,
-      draftMessage: `Hi ${result.client.name}, checking in on the open consultation slots we shared. Let us know which time suits you best.`,
-      dueDate: data.settings.businessDate,
-      unansweredCount: 0,
-      maxAttempts: 2,
-      status: 'scheduled',
-      createdAt: new Date().toISOString(),
-    });
-  }
+  const initialIdempotencyKey = `enq:${result.enquiry.id}:initial`;
+  await persistEnquiryWithOptionalOutbox({
+    client: result.client,
+    enquiry: result.enquiry,
+    workflowRun: result.workflowRun,
+    followUp: bookingFollowUp,
+    optOutClientId: result.optedOutClientId || undefined,
+    outboxIntent: eligibleAutoReply
+      ? {
+          idempotencyKey: initialIdempotencyKey,
+          recipientEmail: result.enquiry.clientEmail,
+          subject: `Re: ${result.enquiry.subject}`,
+          bodyText: result.enquiry.draftReply,
+          senderName: data.settings.emailSenderName,
+        }
+      : undefined,
+  });
 
   if (eligibleAutoReply) {
     const emailResult = await dispatchEmailWithOutbox({
-      idempotencyKey: `enq:${result.enquiry.id}:initial`,
+      idempotencyKey: initialIdempotencyKey,
       entityType: 'enquiry',
       entityId: result.enquiry.id,
       to: result.enquiry.clientEmail,
@@ -462,6 +480,10 @@ async function handleEnquirySubmission(
       result.enquiry.status = 'approved_queued';
       result.enquiry.deliveryError = emailResult.error;
       result.workflowRun.outcome = 'approved_queued';
+    } else if (emailResult.status === 'uncertain' || emailResult.status === 'in_flight') {
+      result.enquiry.status = 'delivery_uncertain';
+      result.enquiry.deliveryError = emailResult.error;
+      result.workflowRun.outcome = 'delivery_uncertain';
     } else {
       result.enquiry.status = 'delivery_failed';
       result.enquiry.deliveryError = emailResult.error;
@@ -475,7 +497,9 @@ async function handleEnquirySubmission(
         ? `Auto-reply accepted by provider (${emailResult.providerId ?? 'ok'})`
         : emailResult.status === 'not_configured'
           ? 'Auto-reply approved & queued (outbound email provider not configured)'
-          : `Auto-reply dispatch failed: ${emailResult.error}`,
+          : emailResult.status === 'uncertain' || emailResult.status === 'in_flight'
+            ? `Auto-reply delivery uncertain — verify provider logs before resending: ${emailResult.error}`
+            : `Auto-reply dispatch failed: ${emailResult.error}`,
       durationMs: 4,
       outcome: emailResult.ok ? 'ok' : 'flagged',
     });
@@ -894,12 +918,12 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
 
     const now = new Date().toISOString();
     const { action, replyText } = parsed.data;
-    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
+    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'uncertain' | 'not_applicable' =
+      'not_applicable';
     let deliveryMessage: string | undefined;
 
     if (action === 'approve_send') {
       const outboundText = replyText?.trim() || enquiry.draftReply;
-      enquiry.finalReply = outboundText;
       const digest = createHash('sha256').update(outboundText).digest('hex').slice(0, 12);
       const emailResult = await dispatchEmailWithOutbox({
         idempotencyKey: `enq:${enquiry.id}:approve:${digest}`,
@@ -909,7 +933,36 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         subject: `Re: ${enquiry.subject}`,
         text: outboundText,
         senderName: data.settings.emailSenderName,
+        blockIfOtherEntityActive: true,
       });
+
+      if (!emailResult.ok && emailResult.blockedBeforeSend) {
+        if (emailResult.status === 'uncertain') {
+          return res.status(409).json({
+            error:
+              'A previous email attempt for this enquiry has uncertain delivery status. Verify provider logs and reconcile it in Follow-ups before sending again.',
+            code: 'DELIVERY_UNCERTAIN',
+            outboxMessageId: emailResult.outboxMessageId,
+          });
+        }
+        if (emailResult.status === 'in_flight') {
+          return res.status(409).json({
+            error:
+              'An email dispatch for this enquiry is currently in progress. Please wait and refresh.',
+            code: 'DELIVERY_IN_FLIGHT',
+            outboxMessageId: emailResult.outboxMessageId,
+          });
+        }
+        if (emailResult.status === 'already_sent') {
+          return res.status(409).json({
+            error: emailResult.error,
+            code: 'ALREADY_SENT',
+            outboxMessageId: emailResult.outboxMessageId,
+          });
+        }
+      }
+
+      enquiry.finalReply = outboundText;
 
       if (emailResult.ok) {
         enquiry.status = 'approved_sent';
@@ -927,12 +980,30 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         deliveryStatus = 'not_configured';
         deliveryMessage =
           'Reply approved and saved, but NOT emailed yet (configure EMAIL_API_KEY and EMAIL_FROM_ADDRESS).';
+      } else if (emailResult.status === 'uncertain' || emailResult.status === 'in_flight') {
+        enquiry.status = 'delivery_uncertain';
+        enquiry.handledBy = 'pending';
+        enquiry.deliveryError = emailResult.error;
+        deliveryStatus = 'uncertain';
+        deliveryMessage =
+          'Delivery outcome is uncertain (timeout or provider 5xx). Blind resend is blocked — reconcile in Follow-ups after checking provider logs.';
       } else {
         enquiry.status = 'delivery_failed';
         enquiry.handledBy = 'pending';
         enquiry.deliveryError = emailResult.error;
         deliveryStatus = 'failed';
         deliveryMessage = `Email dispatch failed (retryable): ${emailResult.error}`;
+      }
+      if (enquiry.workflowRunId) {
+        const wfOutcome =
+          deliveryStatus === 'sent'
+            ? 'auto_handled'
+            : deliveryStatus === 'not_configured'
+              ? 'approved_queued'
+              : deliveryStatus === 'uncertain'
+                ? 'delivery_uncertain'
+                : 'delivery_failed';
+        await updateWorkflowRunOutcome(enquiry.workflowRunId, wfOutcome);
       }
     } else if (action === 'take_over') {
       enquiry.status = 'taken_over';
@@ -956,7 +1027,9 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
           ? `${req.user!.fullName} approved & emailed reply to ${enquiry.clientName}`
           : deliveryStatus === 'not_configured'
             ? `${req.user!.fullName} approved reply for ${enquiry.clientName} (queued — email not configured)`
-            : `${req.user!.fullName} approved reply for ${enquiry.clientName} (send failed — retryable)`,
+            : deliveryStatus === 'uncertain'
+              ? `${req.user!.fullName} approved reply for ${enquiry.clientName} (uncertain delivery — verify provider logs)`
+              : `${req.user!.fullName} approved reply for ${enquiry.clientName} (send failed — retryable)`,
       take_over: `${req.user!.fullName} took over ${enquiry.clientName}`,
       reject: `${req.user!.fullName} rejected draft for ${enquiry.clientName}`,
       escalate: `${req.user!.fullName} escalated ${enquiry.clientName} for Founder review`,
@@ -999,49 +1072,61 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     const client = data.clients.find((c) => c.id === req.params.id);
     if (!client) return res.status(404).json({ error: 'Client not found.' });
 
-    if (typeof parsed.data.optedOut === 'boolean') {
-      client.optedOut = parsed.data.optedOut;
-      if (parsed.data.optedOut) {
-        client.optedOutAt = new Date().toISOString();
-        client.stage = 'opted_out';
-        await stopOpenFollowUpsForClient(
-          client.id,
-          'stopped_optout',
-          'Contact opted out. Automated outreach permanently stopped.'
-        );
+    let updatedClient = client;
+    if (parsed.data.optedOut === true) {
+      const optedOut = await optOutClientTransactional(client.id, parsed.data.notes);
+      if (optedOut) updatedClient = optedOut;
+    } else {
+      if (typeof parsed.data.optedOut === 'boolean') {
+        client.optedOut = parsed.data.optedOut;
       }
+      if (parsed.data.stage && !client.optedOut) {
+        client.stage = parsed.data.stage;
+      }
+      if (typeof parsed.data.notes === 'string') {
+        client.notes = parsed.data.notes;
+      }
+      client.updatedAt = new Date().toISOString();
+      await upsertClient(client);
     }
-    if (parsed.data.stage && !client.optedOut) {
-      client.stage = parsed.data.stage;
-    }
-    if (typeof parsed.data.notes === 'string') {
-      client.notes = parsed.data.notes;
-    }
-    client.updatedAt = new Date().toISOString();
-    await upsertClient(client);
 
     await addAuditEvent({
       actor: req.user!.fullName,
       action: parsed.data.optedOut ? 'client_opted_out' : 'client_updated',
       entityType: 'client',
-      entityId: client.id,
+      entityId: updatedClient.id,
       summary: parsed.data.optedOut
-        ? `Suppressed all automated outreach for ${client.name}`
-        : `Updated CRM profile for ${client.name}`,
+        ? `Suppressed all automated outreach for ${updatedClient.name}`
+        : `Updated CRM profile for ${updatedClient.name}`,
     });
 
-    return res.json({ client, workspace: await buildWorkspacePayload(req.user!) });
+    return res.json({ client: updatedClient, workspace: await buildWorkspacePayload(req.user!) });
   });
 
-  // Deterministic live calendar availability check
+  // Deterministic live calendar availability check (validates date and respects duration & working hours)
   app.get('/api/consultations/availability', requireAuth, async (req, res) => {
     const data = await loadWorkspaceData();
-    const date =
-      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-        ? req.query.date
-        : data.settings.businessDate;
-    const availableSlots = getAvailableSlotsForDate(date, data.consultations);
-    res.json({ date, availableSlots });
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const date = rawDate || data.settings.businessDate;
+    if (!isValidCalendarDate(date)) {
+      return res.status(400).json({ error: `Invalid calendar date "${date}". Use YYYY-MM-DD.` });
+    }
+    let durationMinutes = 45;
+    if (typeof req.query.durationMinutes === 'string' && req.query.durationMinutes.trim() !== '') {
+      const parsedDuration = Number(req.query.durationMinutes);
+      if (!Number.isInteger(parsedDuration) || parsedDuration < 15 || parsedDuration > 240) {
+        return res.status(400).json({ error: 'durationMinutes must be an integer between 15 and 240.' });
+      }
+      durationMinutes = parsedDuration;
+    }
+    const availableSlots = getAvailableSlotsForDate(
+      date,
+      data.consultations,
+      durationMinutes,
+      data.settings.workingHoursStart,
+      data.settings.workingHoursEnd
+    );
+    res.json({ date, durationMinutes, availableSlots });
   });
 
   // Book consultation atomically (validates calendar dates, working hours, interval overlap & consent)
@@ -1099,8 +1184,10 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
       });
     } catch (err) {
       const errInfo = err as { code?: string; statusCode?: number; message?: string };
-      if (errInfo.statusCode === 400) {
-        return res.status(400).json({ error: errInfo.message || 'Invalid consultation booking input.' });
+      if (errInfo.statusCode === 400 || errInfo.statusCode === 404) {
+        return res
+          .status(errInfo.statusCode)
+          .json({ error: errInfo.message || 'Invalid consultation booking input.' });
       }
       if (errInfo.code === '23505') {
         return res.status(409).json({
@@ -1113,12 +1200,81 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
 
   app.patch('/api/consultations/:id', requireAuth, async (req, res) => {
     const schema = z.object({
-      status: z.enum(['on_track', 'upcoming', 'confirmed', 'completed', 'cancelled']),
+      status: z.enum(['on_track', 'upcoming', 'confirmed', 'completed', 'cancelled']).optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      time: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      durationMinutes: z.number().int().min(15).max(180).optional(),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: 'Invalid status.' });
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid consultation update payload.' });
 
-    const updated = await updateConsultationStatus(req.params.id, parsed.data.status);
+    const wantsReschedule =
+      parsed.data.date !== undefined ||
+      parsed.data.time !== undefined ||
+      parsed.data.durationMinutes !== undefined;
+
+    if (!wantsReschedule && !parsed.data.status) {
+      return res.status(400).json({ error: 'Provide a status or reschedule slot details.' });
+    }
+
+    if (wantsReschedule) {
+      const data = await loadWorkspaceData();
+      const existing = data.consultations.find((c) => c.id === req.params.id);
+      if (!existing) return res.status(404).json({ error: 'Consultation not found.' });
+
+      const nextDate = parsed.data.date ?? existing.date;
+      const nextTime = parsed.data.time ?? existing.time;
+      const nextDuration = parsed.data.durationMinutes ?? existing.durationMinutes;
+
+      if (!isValidCalendarDate(nextDate)) {
+        return res.status(400).json({ error: `Invalid calendar date "${nextDate}".` });
+      }
+      if (
+        !isPermittedBusinessSlot(
+          nextTime,
+          nextDuration,
+          data.settings.workingHoursStart,
+          data.settings.workingHoursEnd
+        )
+      ) {
+        return res.status(400).json({
+          error: `Slot ${nextTime} (${nextDuration}m) is outside permitted business hours (${data.settings.workingHoursStart}–${data.settings.workingHoursEnd} WAT).`,
+        });
+      }
+
+      try {
+        const rescheduled = await rescheduleConsultationTransactional({
+          id: existing.id,
+          date: nextDate,
+          time: nextTime,
+          durationMinutes: nextDuration,
+        });
+        if (!rescheduled) return res.status(404).json({ error: 'Consultation not found.' });
+
+        await addAuditEvent({
+          actor: req.user!.fullName,
+          action: 'consultation_rescheduled',
+          entityType: 'consultation',
+          entityId: rescheduled.id,
+          summary: `Rescheduled ${rescheduled.clientName} consultation to ${rescheduled.date} ${rescheduled.time} (${rescheduled.durationMinutes}m)`,
+        });
+
+        return res.json({ consultation: rescheduled, workspace: await buildWorkspacePayload(req.user!) });
+      } catch (err) {
+        const errInfo = err as { code?: string; statusCode?: number; message?: string };
+        if (errInfo.statusCode === 400 || errInfo.statusCode === 404) {
+          return res.status(errInfo.statusCode).json({ error: errInfo.message || 'Cannot reschedule consultation.' });
+        }
+        if (errInfo.code === '23505') {
+          return res.status(409).json({
+            error: `Slot ${nextDate} at ${nextTime} overlaps or conflicts with an active consultation.`,
+          });
+        }
+        throw err;
+      }
+    }
+
+    const updated = await updateConsultationStatus(req.params.id, parsed.data.status!);
     if (!updated) return res.status(404).json({ error: 'Consultation not found.' });
 
     await addAuditEvent({
@@ -1132,7 +1288,7 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     return res.json({ consultation: updated, workspace: await buildWorkspacePayload(req.user!) });
   });
 
-  // Follow-up stop-rule actions
+  // Follow-up stop-rule actions coordinated with atomic per-client advisory locks & claim tokens
   app.post('/api/followups/:id/action', requireAuth, async (req, res) => {
     const schema = z.object({
       action: z.enum(['send', 'mark_replied', 'opt_out']),
@@ -1140,119 +1296,346 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid follow-up action.' });
 
-    const executeFollowUpAction = async (): Promise<{
-      statusCode: number;
-      body: Record<string, unknown>;
-    }> => {
-      const data = await loadWorkspaceData();
-      const fu = data.followUps.find((f) => f.id === req.params.id);
-      if (!fu) return { statusCode: 404, body: { error: 'Follow-up not found.' } };
-      const client = data.clients.find((c) => c.id === fu.clientId);
+    const data = await loadWorkspaceData();
+    const fu = data.followUps.find((f) => f.id === req.params.id);
+    if (!fu) return res.status(404).json({ error: 'Follow-up not found.' });
+    const client = data.clients.find((c) => c.id === fu.clientId);
 
-      const rule = evaluateFollowUpRule({
-        followUp: fu,
-        clientOptedOut: Boolean(client?.optedOut) || parsed.data.action === 'opt_out',
-        clientReplied: parsed.data.action === 'mark_replied',
-        clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
-      });
-
-      if (parsed.data.action === 'opt_out' && client) {
-        client.optedOut = true;
-        client.optedOutAt = new Date().toISOString();
-        client.stage = 'opted_out';
-        client.updatedAt = new Date().toISOString();
-        await upsertClient(client);
-      }
-
-      let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'not_applicable' = 'not_applicable';
-      let summaryMessage = rule.reason;
-
-      if (parsed.data.action === 'send') {
-        if (!rule.canSend) {
-          fu.status = rule.nextStatus;
-          fu.stopReason = rule.reason;
-        } else {
-          const nextAttemptNumber = fu.unansweredCount + 1;
-          const emailResult = await dispatchEmailWithOutbox({
-            idempotencyKey: `fu:${fu.id}:attempt:${nextAttemptNumber}`,
-            entityType: 'followup',
-            entityId: fu.id,
-            to: fu.clientEmail,
-            subject: fu.subject,
-            text: fu.draftMessage,
-            senderName: data.settings.emailSenderName,
-          });
-          if (emailResult.ok) {
-            const today = new Date().toISOString().slice(0, 10);
-            fu.unansweredCount += 1;
-            fu.lastSentAt = emailResult.sentAt;
-            fu.deliveryProviderId = emailResult.providerId;
-            fu.deliveryError = undefined;
-            if (fu.unansweredCount >= fu.maxAttempts) {
-              fu.status = 'stopped_max_attempts';
-              fu.stopReason = 'Reached max of 2 unanswered messages. Further automated outreach stopped.';
-              summaryMessage = `Follow-up attempt ${fu.unansweredCount}/${fu.maxAttempts} accepted by provider; outreach stopped per 2-attempt cap.`;
-            } else {
-              fu.dueDate = addDaysToIsoDate(today, resolveFollowUpRetryDays());
-              fu.status = 'scheduled';
-              fu.stopReason = `Attempt 1 accepted by provider; Attempt 2 scheduled for ${fu.dueDate} if no reply.`;
-              summaryMessage = `Follow-up attempt 1/${fu.maxAttempts} accepted by provider for ${fu.clientEmail}; Attempt 2 scheduled for ${fu.dueDate}.`;
-            }
-            deliveryStatus = 'sent';
-          } else if (emailResult.status === 'not_configured') {
-            fu.status = 'due';
-            fu.deliveryError = emailResult.error;
-            deliveryStatus = 'not_configured';
-            summaryMessage = 'Follow-up kept due — not sent because outbound email is not configured.';
-          } else {
-            fu.status = 'due';
-            fu.deliveryError = emailResult.error;
-            deliveryStatus = 'failed';
-            summaryMessage = `Follow-up delivery failed (retryable): ${emailResult.error}`;
-          }
-        }
+    if (parsed.data.action === 'opt_out') {
+      if (client) {
+        await optOutClientTransactional(client.id);
       } else {
-        fu.status = rule.nextStatus;
-        fu.stopReason = rule.reason;
+        await stopOpenFollowUpsForClient(
+          fu.clientId,
+          'stopped_optout',
+          'Contact opted out. Automated outreach permanently stopped.'
+        );
       }
-
-      await updateFollowUp(fu);
-
+      const updated = (await loadWorkspaceData()).followUps.find((f) => f.id === fu.id) ?? fu;
+      const summaryMessage = 'Contact opted out. Automated outreach permanently stopped.';
       await addAuditEvent({
         actor: req.user!.fullName,
-        action:
-          parsed.data.action === 'send' && deliveryStatus !== 'sent'
-            ? `followup_send_${deliveryStatus}`
-            : `followup_${parsed.data.action}`,
+        action: 'followup_opt_out',
         entityType: 'followup',
         entityId: fu.id,
         summary: `${fu.clientName}: ${summaryMessage}`,
       });
-
-      return {
-        statusCode: 200,
-        body: {
-          followUp: fu,
-          rule,
-          deliveryStatus,
-          deliveryMessage: summaryMessage,
-          workspace: await buildWorkspacePayload(req.user!),
-        },
-      };
-    };
-
-    if (parsed.data.action === 'send') {
-      const lockOutcome = await tryRunWithSchedulerLock(executeFollowUpAction);
-      if (!lockOutcome.acquired) {
-        return res.status(409).json({
-          error: 'Scheduler or another follow-up dispatch is currently running. Please retry shortly.',
-        });
-      }
-      return res.status(lockOutcome.value.statusCode).json(lockOutcome.value.body);
+      return res.json({
+        followUp: updated,
+        rule: evaluateFollowUpRule({
+          followUp: updated,
+          clientOptedOut: true,
+          clientReplied: false,
+          clientBooked: false,
+        }),
+        deliveryStatus: 'not_applicable',
+        deliveryMessage: summaryMessage,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
     }
 
-    const result = await executeFollowUpAction();
-    return res.status(result.statusCode).json(result.body);
+    if (parsed.data.action === 'mark_replied') {
+      const updated = (await markFollowUpRepliedTransactional(fu.id)) ?? fu;
+      const summaryMessage = updated.stopReason || 'Prospect replied. Automated follow-up stopped.';
+      await addAuditEvent({
+        actor: req.user!.fullName,
+        action: 'followup_mark_replied',
+        entityType: 'followup',
+        entityId: fu.id,
+        summary: `${fu.clientName}: ${summaryMessage}`,
+      });
+      return res.json({
+        followUp: updated,
+        rule: evaluateFollowUpRule({
+          followUp: updated,
+          clientOptedOut: false,
+          clientReplied: true,
+          clientBooked: false,
+        }),
+        deliveryStatus: 'not_applicable',
+        deliveryMessage: summaryMessage,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
+    }
+
+    // action === 'send': claim atomically under per-client advisory lock before HTTP send
+    const todayWAT = getBusinessDateInWAT();
+    const claim = await claimFollowUpForDispatch(fu.id, {
+      businessDate: todayWAT >= data.settings.businessDate ? todayWAT : data.settings.businessDate,
+      allowPromoteScheduled: true,
+    });
+
+    if (claim.action === 'skip') {
+      if (claim.reason === 'in_flight') {
+        return res.status(409).json({
+          error: 'This follow-up is currently being sent by another worker. Please retry shortly.',
+        });
+      }
+      if (claim.reason === 'uncertain') {
+        return res.status(409).json({
+          error:
+            'A previous send for this follow-up ended in an uncertain state. Verify provider logs and reconcile it before sending again.',
+        });
+      }
+      return res.status(409).json({
+        error: `Follow-up cannot be dispatched right now (${claim.reason}).`,
+      });
+    }
+
+    if (claim.action === 'stopped') {
+      await addAuditEvent({
+        actor: req.user!.fullName,
+        action: 'followup_send_stopped',
+        entityType: 'followup',
+        entityId: fu.id,
+        summary: `${fu.clientName}: ${claim.reason}`,
+      });
+      return res.json({
+        followUp: claim.followUp,
+        rule: { canSend: false, nextStatus: claim.followUp.status, reason: claim.reason },
+        deliveryStatus: 'not_applicable',
+        deliveryMessage: claim.reason,
+        workspace: await buildWorkspacePayload(req.user!),
+      });
+    }
+
+    const emailResult = await dispatchEmailWithOutbox({
+      idempotencyKey: `fu:${claim.followUp.id}:attempt:${claim.attemptNumber}`,
+      entityType: 'followup',
+      entityId: claim.followUp.id,
+      to: claim.followUp.clientEmail,
+      subject: claim.followUp.subject,
+      text: claim.followUp.draftMessage,
+      senderName: data.settings.emailSenderName,
+    });
+
+    let deliveryStatus: 'sent' | 'not_configured' | 'failed' | 'uncertain' | 'not_applicable' =
+      'not_applicable';
+    let summaryMessage = '';
+    let finalFu = claim.followUp;
+
+    if (emailResult.ok) {
+      const reachedMax = claim.attemptNumber >= claim.followUp.maxAttempts;
+      const nextDueDate = reachedMax
+        ? claim.followUp.dueDate
+        : addDaysToIsoDate(todayWAT, resolveFollowUpRetryDays());
+      const finalized = await finalizeFollowUpDispatch(claim.followUp.id, claim.claimToken, {
+        status: reachedMax ? 'stopped_max_attempts' : 'scheduled',
+        dueDate: nextDueDate,
+        unansweredCount: claim.attemptNumber,
+        lastSentAt: emailResult.sentAt,
+        deliveryProviderId: emailResult.providerId,
+        deliveryError: undefined,
+        stopReason: reachedMax
+          ? 'Reached max of 2 unanswered messages. Further automated outreach stopped.'
+          : `Attempt 1 accepted by provider; Attempt 2 scheduled for ${nextDueDate} if no reply.`,
+      });
+      finalFu = finalized.followUp ?? claim.followUp;
+      deliveryStatus = 'sent';
+      summaryMessage = finalized.applied
+        ? reachedMax
+          ? `Follow-up attempt ${claim.attemptNumber}/${claim.followUp.maxAttempts} accepted by provider; outreach stopped per 2-attempt cap.`
+          : `Follow-up attempt 1/${claim.followUp.maxAttempts} accepted by provider for ${claim.followUp.clientEmail}; Attempt 2 scheduled for ${nextDueDate}.`
+        : 'Follow-up was stopped concurrently due to a reply, opt-out, or booking; stopped status preserved.';
+    } else if (emailResult.status === 'not_configured') {
+      const finalized = await finalizeFollowUpDispatch(claim.followUp.id, claim.claimToken, {
+        status: 'due',
+        dueDate: claim.followUp.dueDate,
+        unansweredCount: claim.followUp.unansweredCount,
+        lastSentAt: claim.followUp.lastSentAt,
+        stopReason: claim.followUp.stopReason,
+        deliveryProviderId: claim.followUp.deliveryProviderId,
+        deliveryError: emailResult.error,
+      });
+      finalFu = finalized.followUp ?? claim.followUp;
+      deliveryStatus = 'not_configured';
+      summaryMessage = 'Follow-up kept due — not sent because outbound email is not configured.';
+    } else if (emailResult.status === 'uncertain' || emailResult.status === 'in_flight') {
+      const finalized = await finalizeFollowUpDispatch(claim.followUp.id, claim.claimToken, {
+        status: 'due',
+        dueDate: claim.followUp.dueDate,
+        unansweredCount: claim.followUp.unansweredCount,
+        lastSentAt: claim.followUp.lastSentAt,
+        stopReason: claim.followUp.stopReason,
+        deliveryProviderId: claim.followUp.deliveryProviderId,
+        deliveryError: emailResult.error,
+      });
+      finalFu = finalized.followUp ?? claim.followUp;
+      deliveryStatus = 'uncertain';
+      summaryMessage =
+        'Follow-up delivery outcome is uncertain. Verify provider logs and reconcile before resending.';
+    } else if (emailResult.status === 'suppressed') {
+      const finalized = await finalizeFollowUpDispatch(claim.followUp.id, claim.claimToken, {
+        status: 'due',
+        dueDate: claim.followUp.dueDate,
+        unansweredCount: claim.followUp.unansweredCount,
+        lastSentAt: claim.followUp.lastSentAt,
+        stopReason: claim.followUp.stopReason,
+        deliveryProviderId: claim.followUp.deliveryProviderId,
+        deliveryError: emailResult.error,
+      });
+      finalFu = finalized.followUp ?? claim.followUp;
+      deliveryStatus = 'not_applicable';
+      summaryMessage = emailResult.error;
+    } else {
+      const finalized = await finalizeFollowUpDispatch(claim.followUp.id, claim.claimToken, {
+        status: 'due',
+        dueDate: claim.followUp.dueDate,
+        unansweredCount: claim.followUp.unansweredCount,
+        lastSentAt: claim.followUp.lastSentAt,
+        stopReason: claim.followUp.stopReason,
+        deliveryProviderId: claim.followUp.deliveryProviderId,
+        deliveryError: emailResult.error,
+      });
+      finalFu = finalized.followUp ?? claim.followUp;
+      deliveryStatus = 'failed';
+      summaryMessage = `Follow-up delivery failed (retryable): ${emailResult.error}`;
+    }
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: deliveryStatus === 'sent' ? 'followup_send' : `followup_send_${deliveryStatus}`,
+      entityType: 'followup',
+      entityId: finalFu.id,
+      summary: `${finalFu.clientName}: ${summaryMessage}`,
+    });
+
+    return res.json({
+      followUp: finalFu,
+      rule: evaluateFollowUpRule({
+        followUp: finalFu,
+        clientOptedOut: Boolean(client?.optedOut),
+        clientReplied: false,
+        clientBooked: client?.stage === 'consultation_booked' || client?.stage === 'active_client',
+      }),
+      deliveryStatus,
+      deliveryMessage: summaryMessage,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
+  });
+
+  // Founder-only outbound delivery outbox inspection & uncertain-delivery reconciliation
+  app.get('/api/outbox', requireAuth, requireRole('founder'), async (_req, res) => {
+    const messages = await listOutboundMessages(100);
+    return res.json({ messages });
+  });
+
+  app.post('/api/outbox/:id/reconcile', requireAuth, requireRole('founder'), async (req, res) => {
+    const schema = z.object({
+      resolution: z.enum(['confirm_sent', 'confirm_not_sent_retry', 'suppress']),
+      note: z.string().trim().min(3).max(500),
+      providerId: z.string().trim().max(120).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid reconciliation input.' });
+    }
+
+    const updated = await reconcileOutboundMessage({
+      id: req.params.id,
+      resolution: parsed.data.resolution,
+      actorName: req.user!.fullName,
+      note: parsed.data.note,
+      providerId: parsed.data.providerId,
+    });
+    if (!updated) {
+      return res.status(409).json({
+        error: 'Outbox message not found or already finalized/in-flight and cannot be reconciled.',
+      });
+    }
+
+    const data = await loadWorkspaceData();
+    const nowIso = new Date().toISOString();
+    const todayWAT = getBusinessDateInWAT();
+    let auditEntityType: 'enquiry' | 'followup' | 'consultation' = 'enquiry';
+
+    if (updated.entityType === 'enquiry') {
+      auditEntityType = 'enquiry';
+      const enq = data.enquiries.find((e) => e.id === updated.entityId);
+      if (enq) {
+        if (parsed.data.resolution === 'confirm_sent') {
+          enq.status = enq.handledBy === 'ai_auto' ? 'auto_handled' : 'approved_sent';
+          enq.firstResponseAt = enq.firstResponseAt || updated.acceptedAt || nowIso;
+          enq.resolvedAt = enq.resolvedAt || updated.acceptedAt || nowIso;
+          enq.deliveryProviderId = updated.providerId;
+          enq.deliveryError = undefined;
+          if (enq.workflowRunId) {
+            await updateWorkflowRunOutcome(
+              enq.workflowRunId,
+              enq.handledBy === 'ai_auto' ? 'auto_handled' : 'approved_queued'
+            );
+          }
+        } else if (parsed.data.resolution === 'confirm_not_sent_retry') {
+          enq.status = 'delivery_failed';
+          enq.deliveryError = parsed.data.note;
+          if (enq.workflowRunId) {
+            await updateWorkflowRunOutcome(enq.workflowRunId, 'delivery_failed');
+          }
+        } else {
+          enq.status = 'escalated';
+          enq.deliveryError = `Suppressed during reconciliation: ${parsed.data.note}`;
+          if (enq.workflowRunId) {
+            await updateWorkflowRunOutcome(enq.workflowRunId, 'escalated');
+          }
+        }
+        await updateEnquiry(enq);
+      }
+    } else if (updated.entityType === 'followup') {
+      auditEntityType = 'followup';
+      const fu = data.followUps.find((f) => f.id === updated.entityId);
+      if (fu) {
+        const isStopped = fu.status.startsWith('stopped_');
+        if (!isStopped) {
+          if (parsed.data.resolution === 'confirm_sent') {
+            const match = updated.idempotencyKey.match(/:attempt:(\d+)$/);
+            const attemptNum = match ? Math.max(fu.unansweredCount + 1, Number(match[1])) : fu.unansweredCount + 1;
+            fu.unansweredCount = attemptNum;
+            fu.lastSentAt = updated.acceptedAt || nowIso;
+            fu.deliveryProviderId = updated.providerId;
+            fu.deliveryError = undefined;
+            fu.claimToken = undefined;
+            fu.claimExpiresAt = undefined;
+            if (attemptNum >= fu.maxAttempts) {
+              fu.status = 'stopped_max_attempts';
+              fu.stopReason = 'Verified sent during reconciliation; reached 2-attempt policy cap.';
+            } else {
+              fu.dueDate = addDaysToIsoDate(todayWAT, resolveFollowUpRetryDays());
+              fu.status = 'scheduled';
+              fu.stopReason = `Attempt ${attemptNum} verified sent; Attempt ${attemptNum + 1} scheduled for ${fu.dueDate}.`;
+            }
+          } else if (parsed.data.resolution === 'confirm_not_sent_retry') {
+            fu.status = 'due';
+            fu.claimToken = undefined;
+            fu.claimExpiresAt = undefined;
+            fu.deliveryError = parsed.data.note;
+          } else {
+            fu.status = 'stopped_optout';
+            fu.claimToken = undefined;
+            fu.claimExpiresAt = undefined;
+            fu.stopReason = `Suppressed during reconciliation: ${parsed.data.note}`;
+          }
+          await updateFollowUp(fu);
+        }
+      }
+    } else if (updated.entityType === 'consultation_reminder') {
+      auditEntityType = 'consultation';
+      if (parsed.data.resolution === 'confirm_sent') {
+        await markConsultationReminderSent(updated.entityId);
+      }
+    }
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: `outbox_reconciled_${parsed.data.resolution}`,
+      entityType: auditEntityType,
+      entityId: updated.entityId,
+      summary: `Reconciled outbox ${updated.id} (${updated.idempotencyKey}) as ${parsed.data.resolution}: ${parsed.data.note}`,
+    });
+
+    return res.json({
+      message: updated,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
   });
 
   // Run deterministic follow-up scheduler tick (manual trigger sharing background worker)
@@ -1327,6 +1710,102 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
     return res.json({ doc, workspace: await buildWorkspacePayload(req.user!) });
   });
 
+  app.put('/api/knowledge/:id', requireAuth, requireRole('founder'), async (req, res) => {
+    const parsed = knowledgeDocSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid document payload.' });
+    }
+
+    const data = await loadWorkspaceData();
+    const existing = data.knowledgeDocs.find((d) => d.id === req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Document not found.' });
+
+    const contentChanged =
+      existing.title !== parsed.data.title || existing.content !== parsed.data.content;
+    const embedding =
+      parsed.data.approvalStatus === 'approved'
+        ? contentChanged || !existing.embedding
+          ? ((await generateTextEmbedding(`${parsed.data.title} ${parsed.data.content}`)) ?? undefined)
+          : existing.embedding
+        : existing.embedding;
+
+    const updated = {
+      ...existing,
+      ...parsed.data,
+      updatedAt: new Date().toISOString(),
+      embedding,
+    };
+    await upsertKnowledgeDoc(updated);
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'knowledge_doc_updated',
+      entityType: 'knowledge',
+      entityId: updated.id,
+      summary: `Edited document "${updated.title}" (v${updated.version}, ${updated.approvalStatus})`,
+    });
+
+    return res.json({ doc: updated, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  app.delete('/api/knowledge/:id', requireAuth, requireRole('founder'), async (req, res) => {
+    const removed = await deleteKnowledgeDoc(req.params.id);
+    if (!removed) return res.status(404).json({ error: 'Document not found.' });
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'knowledge_doc_deleted',
+      entityType: 'knowledge',
+      entityId: removed.id,
+      summary: `Deleted document "${removed.title}"`,
+    });
+
+    return res.json({ deletedId: removed.id, workspace: await buildWorkspacePayload(req.user!) });
+  });
+
+  app.post('/api/knowledge/bulk', requireAuth, requireRole('founder'), async (req, res) => {
+    const bulkSchema = z.object({
+      docs: z.array(knowledgeDocSchema).min(1).max(25),
+    });
+    const parsed = bulkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message ?? 'Provide 1 to 25 valid knowledge documents.',
+      });
+    }
+
+    const createdIds: string[] = [];
+    const now = new Date().toISOString();
+    for (let i = 0; i < parsed.data.docs.length; i++) {
+      const item = parsed.data.docs[i];
+      const embedding =
+        item.approvalStatus === 'approved'
+          ? ((await generateTextEmbedding(`${item.title} ${item.content}`)) ?? undefined)
+          : undefined;
+      const doc = {
+        id: `kb-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        ...item,
+        updatedAt: now,
+        embedding,
+      };
+      await upsertKnowledgeDoc(doc);
+      createdIds.push(doc.id);
+    }
+
+    await addAuditEvent({
+      actor: req.user!.fullName,
+      action: 'knowledge_docs_bulk_imported',
+      entityType: 'knowledge',
+      entityId: createdIds[0] ?? 'bulk',
+      summary: `Bulk imported ${createdIds.length} knowledge document(s)`,
+    });
+
+    return res.status(201).json({
+      importedCount: createdIds.length,
+      workspace: await buildWorkspacePayload(req.user!),
+    });
+  });
+
   // Grounded Business Knowledge Assistant (RAG — approved docs only, uses pgvector when active)
   app.post('/api/assistant/ask', requireAuth, async (req, res) => {
     const parsed = assistantQuerySchema.safeParse(req.body);
@@ -1382,7 +1861,11 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
       const llm = await answerAssistantWithGemini({ question, citations, opsSummary });
       if (llm) {
         const claimCheck = isOpsQuery
-          ? { grounded: true as const }
+          ? verifyOperationalClaimsAgainstSnapshot({
+              answer: llm.answer,
+              opsSummary,
+              citations,
+            })
           : verifyDraftClaimsAgainstCitations({
               draftReply: llm.answer,
               category: 'service_info',
@@ -1393,22 +1876,28 @@ export async function createApp(options: { attachVite?: boolean } = {}) {
         reply = {
           answer: grounded
             ? llm.answer
-            : 'I could not confirm every detail of that response strictly from approved BLEN Consult documents. Please review the cited sources or check with the founder.',
+            : isOpsQuery
+              ? `Current operational summary (verified snapshot): ${opsSummary}`
+              : 'I could not confirm every detail of that response strictly from approved BLEN Consult documents. Please review the cited sources or check with the founder.',
           grounded,
           confidence: grounded
             ? citations.length > 0
               ? Math.min(0.97, 0.72 + citations[0].score * 0.25)
               : 0.92
-            : 0.35,
+            : isOpsQuery
+              ? 0.95
+              : 0.35,
           citations,
           escalated: !grounded,
           escalationReason: !grounded
             ? claimCheck.violation
-              ? `Rule-based claim check failed (${claimCheck.violation}); escalated to founder.`
+              ? isOpsQuery
+                ? `Unverified operational claim replaced with deterministic snapshot (${claimCheck.violation}).`
+                : `Rule-based claim check failed (${claimCheck.violation}); escalated to founder.`
               : 'No approved BLEN document matched this question; verify with the founder.'
             : undefined,
-          modelUsed: llm.modelUsed,
-          mode: 'gemini_live',
+          modelUsed: grounded ? llm.modelUsed : isOpsQuery ? 'deterministic-ops-fallback' : llm.modelUsed,
+          mode: grounded ? 'gemini_live' : isOpsQuery ? 'deterministic_rag' : 'gemini_live',
         };
         return res.json(reply);
       }

@@ -1123,7 +1123,9 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
         return originalFetch(input, init);
       }) as typeof fetch;
 
-      const tick = await schedulerMod.runFollowUpSchedulerTick('Webhook & Reminder Test');
+      const tick = await schedulerMod.runFollowUpSchedulerTick('Webhook & Reminder Test', {
+        now: new Date(`${today}T09:00:00+01:00`),
+      });
       assert.equal(sentTo.includes('bola@replies.test'), false);
       assert.equal(sentTo.includes('zainab@today.test'), true);
       assert.equal(tick.remindersSent >= 1, true);
@@ -1198,4 +1200,725 @@ describe('BLEN Consult API, Auth, RBAC, Email, Follow-up, and Retention Integrat
     assert.equal(sweepData.outboundMessagesDeleted >= 1, true);
     assert.equal(sweepData.inboundRepliesDeleted >= 1, true);
   });
+
+  it('coordinates follow-up claims against concurrent reply/opt-out/booking suppression', async () => {
+    const today = '2026-12-22';
+    const seedFollowUp = async (id: string, email: string) => {
+      await dbMod.upsertClient({
+        id: `cl-${id}`,
+        name: `Race Client ${id}`,
+        email,
+        company: 'Race Co',
+        stage: 'awaiting_followup',
+        interest: 'Advisory',
+        consentGiven: true,
+        consentTimestamp: new Date().toISOString(),
+        optedOut: false,
+        sourceChannel: 'email',
+        notes: '',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      await dbMod.insertFollowUp({
+        id,
+        clientId: `cl-${id}`,
+        clientName: `Race Client ${id}`,
+        clientEmail: email,
+        subject: 'Checking in',
+        draftMessage: 'Checking in on your enquiry.',
+        dueDate: today,
+        unansweredCount: 0,
+        maxAttempts: 2,
+        status: 'due',
+        createdAt: new Date(Date.now() - 3600_000).toISOString(),
+      });
+    };
+
+    // Case 1: inbound reply arrives while follow-up is claimed ('sending')
+    await seedFollowUp('fu-race-reply', 'race-reply@client.test');
+    const c1 = await dbMod.claimFollowUpForDispatch('fu-race-reply', {
+      businessDate: today,
+      allowPromoteScheduled: true,
+    });
+    assert.equal(c1.action, 'claimed');
+    await dbMod.recordInboundReply({
+      fromEmail: 'race-reply@client.test',
+      messageId: 'msg-race-reply-1',
+      subject: 'Re: Checking in',
+      summary: 'I am ready to proceed',
+      receivedAt: new Date().toISOString(),
+    });
+    const f1 = await dbMod.finalizeFollowUpDispatch('fu-race-reply', c1.claimToken, {
+      status: 'scheduled',
+      dueDate: '2026-12-24',
+      unansweredCount: 1,
+      lastSentAt: new Date().toISOString(),
+    });
+    assert.equal(f1.applied, false);
+    assert.equal(f1.followUp?.status, 'stopped_replied');
+
+    // Case 2: opt-out arrives while follow-up is claimed ('sending')
+    await seedFollowUp('fu-race-optout', 'race-optout@client.test');
+    const c2 = await dbMod.claimFollowUpForDispatch('fu-race-optout', {
+      businessDate: today,
+      allowPromoteScheduled: true,
+    });
+    assert.equal(c2.action, 'claimed');
+    await dbMod.optOutClientTransactional('cl-fu-race-optout');
+    const f2 = await dbMod.finalizeFollowUpDispatch('fu-race-optout', c2.claimToken, {
+      status: 'scheduled',
+      dueDate: '2026-12-24',
+      unansweredCount: 1,
+      lastSentAt: new Date().toISOString(),
+    });
+    assert.equal(f2.applied, false);
+    assert.equal(f2.followUp?.status, 'stopped_optout');
+
+    // Case 3: booking completes while follow-up is claimed ('sending')
+    await seedFollowUp('fu-race-book', 'race-book@client.test');
+    const c3 = await dbMod.claimFollowUpForDispatch('fu-race-book', {
+      businessDate: today,
+      allowPromoteScheduled: true,
+    });
+    assert.equal(c3.action, 'claimed');
+    await dbMod.bookConsultationTransactional({
+      clientId: 'cl-fu-race-book',
+      clientName: 'Race Client fu-race-book',
+      clientEmail: 'race-book@client.test',
+      title: 'Discovery Call',
+      date: '2026-12-29',
+      time: '11:00',
+      durationMinutes: 45,
+      bookedAutomatically: false,
+      consentGiven: true,
+      businessDate: today,
+    });
+    const f3 = await dbMod.finalizeFollowUpDispatch('fu-race-book', c3.claimToken, {
+      status: 'scheduled',
+      dueDate: '2026-12-24',
+      unansweredCount: 1,
+      lastSentAt: new Date().toISOString(),
+    });
+    assert.equal(f3.applied, false);
+    assert.equal(f3.followUp?.status, 'stopped_converted');
+  });
+
+  it('recovers expired outbox leases as uncertain, dispatches pending intents, blocks bypass resend via 409, and supports Founder reconciliation', async () => {
+    const storeFile = path.join(tmpDir, 'blen-normalized.json');
+    const nowIso = new Date().toISOString();
+    const expiredIso = new Date(Date.now() - 120_000).toISOString();
+
+    await dbMod.upsertClient({
+      id: 'cl-outbox-test',
+      name: 'Outbox Verify Client',
+      email: 'outbox@verify.test',
+      company: 'Verify Co',
+      stage: 'new_enquiry',
+      interest: 'Advisory',
+      consentGiven: true,
+      consentTimestamp: nowIso,
+      optedOut: false,
+      sourceChannel: 'website_form',
+      notes: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    await dbMod.insertEnquiry({
+      id: 'enq-outbox-uncertain',
+      clientId: 'cl-outbox-test',
+      clientName: 'Outbox Verify Client',
+      clientEmail: 'outbox@verify.test',
+      channel: 'website_form',
+      subject: 'Audit scope',
+      message: 'Please share your audit scope.',
+      category: 'service_info',
+      urgency: 'medium',
+      need: 'Audit scope',
+      missingFields: [],
+      reasonBadge: 'Needs review',
+      status: 'needs_review',
+      confidence: 0.9,
+      aiRecommendation: 'Approve send',
+      draftReply: 'Initial draft reply.',
+      citations: [],
+      sensitiveAction: false,
+      promptInjectionFlag: false,
+      createdAt: nowIso,
+      handledBy: 'pending',
+      threadId: 'thr-outbox-1',
+    });
+
+    // Seed an expired 'sending' outbox row and a never-attempted 'pending' enquiry outbox row
+    const claimExpired = await dbMod.claimOutboundDispatch({
+      idempotencyKey: 'enq:enq-outbox-uncertain:approve:orig',
+      entityType: 'enquiry',
+      entityId: 'enq-outbox-uncertain',
+      recipientEmail: 'outbox@verify.test',
+      subject: 'Re: Audit scope',
+      bodyText: 'Original attempt before crash',
+      senderName: 'BLEN',
+    });
+    assert.equal(claimExpired.outcome, 'claimed');
+
+    await dbMod.persistEnquiryWithOptionalOutbox({
+      client: {
+        id: 'cl-outbox-pending',
+        name: 'Pending Recovery',
+        email: 'pending@verify.test',
+        company: 'Pending Co',
+        stage: 'new_enquiry',
+        interest: 'Advisory',
+        consentGiven: true,
+        consentTimestamp: nowIso,
+        optedOut: false,
+        sourceChannel: 'website_form',
+        notes: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      enquiry: {
+        id: 'enq-outbox-pending',
+        clientId: 'cl-outbox-pending',
+        clientName: 'Pending Recovery',
+        clientEmail: 'pending@verify.test',
+        channel: 'website_form',
+        subject: 'Pending question',
+        message: 'Tell me about workshops.',
+        category: 'service_info',
+        urgency: 'low',
+        need: 'Workshops',
+        missingFields: [],
+        reasonBadge: 'Auto-reply queued',
+        status: 'approved_queued',
+        confidence: 0.91,
+        aiRecommendation: 'Auto-reply',
+        draftReply: 'Workshop overview reply.',
+        finalReply: 'Workshop overview reply.',
+        citations: [],
+        sensitiveAction: false,
+        promptInjectionFlag: false,
+        createdAt: nowIso,
+        handledBy: 'ai_auto',
+        threadId: 'thr-outbox-2',
+      },
+      workflowRun: {
+        id: 'wf-outbox-pending',
+        threadId: 'thr-outbox-2',
+        enquiryId: 'enq-outbox-pending',
+        label: 'Pending recovery test',
+        outcome: 'approved_queued',
+        autonomyLevel: 'balanced',
+        confidence: 0.91,
+        steps: [],
+        modelUsed: 'deterministic',
+        createdAt: nowIso,
+      },
+      outboxIntent: {
+        idempotencyKey: 'enq:enq-outbox-pending:initial',
+        recipientEmail: 'pending@verify.test',
+        subject: 'Re: Pending question',
+        bodyText: 'Workshop overview reply.',
+        senderName: 'BLEN',
+      },
+    });
+
+    // Backdate expired lease on disk
+    const raw = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as {
+      outboundMessages: Array<{ idempotencyKey: string; leaseExpiresAt?: string }>;
+    };
+    for (const msg of raw.outboundMessages) {
+      if (msg.idempotencyKey === 'enq:enq-outbox-uncertain:approve:orig') {
+        msg.leaseExpiresAt = expiredIso;
+      }
+    }
+    fs.writeFileSync(storeFile, JSON.stringify(raw, null, 2));
+    dbMod.reloadLocalStoreFromDisk();
+
+    const originalFetch = globalThis.fetch;
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+    const dispatchedTo: string[] = [];
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { to?: string[] };
+          if (body.to) dispatchedTo.push(...body.to);
+          return new Response(JSON.stringify({ id: `rec-${dispatchedTo.length}` }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const tick = await schedulerMod.runFollowUpSchedulerTick('Outbox Recovery Test');
+      assert.equal(tick.recoveredUncertain, 1);
+      assert.equal(tick.recoveredSent, 1);
+      // Expired lease must NOT be resent, never-attempted pending intent MUST be dispatched
+      assert.equal(dispatchedTo.includes('outbox@verify.test'), false);
+      assert.equal(dispatchedTo.includes('pending@verify.test'), true);
+
+      // Trying to approve_send with DIFFERENT reply text (new digest key) MUST be blocked with 409
+      const blocked = await api('/api/enquiries/enq-outbox-uncertain/action', {
+        method: 'POST',
+        token: founderToken,
+        body: { action: 'approve_send', replyText: 'Edited text attempting to bypass key!' },
+      });
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.json.code, 'DELIVERY_UNCERTAIN');
+
+      // Founder reconciles as confirm_not_sent_retry, then approve_send succeeds
+      const outboxRes = await api('/api/outbox', { token: founderToken });
+      assert.equal(outboxRes.status, 200);
+      const uncertainMsg = (
+        outboxRes.json.messages as Array<{ id: string; idempotencyKey: string; status: string }>
+      ).find((m) => m.idempotencyKey === 'enq:enq-outbox-uncertain:approve:orig');
+      assert.equal(uncertainMsg?.status, 'uncertain');
+
+      const recRes = await api(`/api/outbox/${uncertainMsg!.id}/reconcile`, {
+        method: 'POST',
+        token: founderToken,
+        body: {
+          resolution: 'confirm_not_sent_retry',
+          note: 'Checked provider logs — message was never received.',
+        },
+      });
+      assert.equal(recRes.status, 200);
+
+      const retrySend = await api('/api/enquiries/enq-outbox-uncertain/action', {
+        method: 'POST',
+        token: founderToken,
+        body: { action: 'approve_send', replyText: 'Verified retry reply.' },
+      });
+      assert.equal(retrySend.status, 200);
+      assert.equal(retrySend.json.deliveryStatus, 'sent');
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+    }
+  });
+
+  it('skips consultation reminders after appointment start time (WAT), verifies availability duration & clientId/email match, and blocks fabricated ops AI claims', async () => {
+    // 1) Past appointment on same WAT date must NOT send reminder
+    const pastDate = '2026-12-22';
+    const bookingRes = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientName: 'Past Slot Client',
+        clientEmail: 'past@slot.test',
+        title: 'Morning Session',
+        date: pastDate,
+        time: '09:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(bookingRes.status, 201);
+
+    const originalFetch = globalThis.fetch;
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+    const sentTo: string[] = [];
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { to?: string[] };
+          if (body.to) sentTo.push(...body.to);
+          return new Response(JSON.stringify({ id: 'past-check' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      await schedulerMod.runFollowUpSchedulerTick('Past Window Check', {
+        now: new Date(`${pastDate}T12:00:00+01:00`),
+      });
+      assert.equal(sentTo.includes('past@slot.test'), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+    }
+
+    // 2) Availability validates calendar dates & respects durationMinutes
+    const badDate = await api('/api/consultations/availability?date=2026-02-30', { token: founderToken });
+    assert.equal(badDate.status, 400);
+    const durRes = await api('/api/consultations/availability?date=2026-12-28&durationMinutes=120', {
+      token: founderToken,
+    });
+    assert.equal(durRes.status, 200);
+    const slots = durRes.json.availableSlots as string[];
+    assert.ok(slots.includes('15:00'));
+    assert.ok(!slots.includes('15:30'));
+
+    // 3) Booking rejects mismatched clientId + email (400) and nonexistent clientId (404)
+    const pastClientId = (bookingRes.json.consultation as { clientId: string }).clientId;
+    const mismatchRes = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientId: pastClientId,
+        clientName: 'Wrong Email',
+        clientEmail: 'someone-else@slot.test',
+        title: 'Mismatch Test',
+        date: '2026-12-30',
+        time: '10:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(mismatchRes.status, 400);
+
+    const missingClientRes = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientId: 'cl-does-not-exist',
+        clientName: 'Ghost Client',
+        clientEmail: 'ghost@slot.test',
+        title: 'Missing Client Test',
+        date: '2026-12-30',
+        time: '11:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(missingClientRes.status, 404);
+
+    // 4) Operational AI answer with fabricated figure falls back to verified snapshot
+    process.env.GEMINI_API_KEY = 'fake-ops-key';
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return new Response(
+            JSON.stringify({
+              id: 'int-ops-hallucination',
+              status: 'completed',
+              steps: [
+                {
+                  type: 'model_output',
+                  content: [
+                    {
+                      type: 'text',
+                      text: 'Today you have 999 pending approvals and ₦850,000 in unpaid invoices.',
+                    },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      const askRes = await api('/api/assistant/ask', {
+        method: 'POST',
+        token: founderToken,
+        body: { question: 'Give me today operational summary and pending approvals.' },
+      });
+      assert.equal(askRes.status, 200);
+      assert.equal(askRes.json.escalated, true);
+      assert.equal(askRes.json.modelUsed, 'deterministic-ops-fallback');
+      assert.ok(String(askRes.json.answer).includes('verified snapshot'));
+      assert.ok(!String(askRes.json.answer).includes('999'));
+    } finally {
+      globalThis.fetch = originalFetch;
+      process.env.GEMINI_API_KEY = '';
+    }
+  });
+
+  it('supports KB edit, bulk import, delete, consultation rescheduling with 409 conflict, and client notes', async () => {
+    // Bulk import 2 documents (Founder only)
+    const staffBulk = await api('/api/knowledge/bulk', {
+      method: 'POST',
+      token: staffToken,
+      body: {
+        docs: [
+          {
+            title: 'Staff Unauthorized Doc',
+            source: 'Test',
+            category: 'Policy',
+            owner: 'Staff',
+            version: '1.0',
+            approvalStatus: 'draft',
+            accessLevel: 'internal',
+            content: 'Staff should not be able to bulk import documents.',
+          },
+        ],
+      },
+    });
+    assert.equal(staffBulk.status, 403);
+
+    const bulkRes = await api('/api/knowledge/bulk', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        docs: [
+          {
+            title: 'Bulk SOP One',
+            source: 'bulk-one.md',
+            category: 'SOP',
+            owner: 'Founder',
+            version: '1.0',
+            approvalStatus: 'draft',
+            accessLevel: 'public',
+            content: 'Detailed standard operating procedure number one for onboarding.',
+          },
+          {
+            title: 'Bulk SOP Two',
+            source: 'bulk-two.txt',
+            category: 'SOP',
+            owner: 'Founder',
+            version: '1.0',
+            approvalStatus: 'approved',
+            accessLevel: 'internal',
+            content: 'Detailed standard operating procedure number two for internal reviews.',
+          },
+        ],
+      },
+    });
+    assert.equal(bulkRes.status, 201);
+    assert.equal(bulkRes.json.importedCount, 2);
+    const docs = (bulkRes.json.workspace as { knowledgeDocs: Array<{ id: string; title: string }> }).knowledgeDocs;
+    const docOne = docs.find((d) => d.title === 'Bulk SOP One');
+    assert.ok(docOne);
+
+    // Edit doc one
+    const editRes = await api(`/api/knowledge/${docOne!.id}`, {
+      method: 'PUT',
+      token: founderToken,
+      body: {
+        title: 'Bulk SOP One Updated',
+        source: 'bulk-one.md',
+        category: 'SOP',
+        owner: 'Founder',
+        version: '1.1',
+        approvalStatus: 'approved',
+        accessLevel: 'public',
+        content: 'Updated standard operating procedure content with approved details.',
+      },
+    });
+    assert.equal(editRes.status, 200);
+    const editedDoc = editRes.json.doc as { title: string; version: string };
+    assert.equal(editedDoc.title, 'Bulk SOP One Updated');
+    assert.equal(editedDoc.version, '1.1');
+
+    // Delete doc one
+    const delRes = await api(`/api/knowledge/${docOne!.id}`, {
+      method: 'DELETE',
+      token: founderToken,
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.deletedId, docOne!.id);
+    const afterDocs = (delRes.json.workspace as { knowledgeDocs: Array<{ id: string }> }).knowledgeDocs;
+    assert.ok(!afterDocs.some((d) => d.id === docOne!.id));
+
+    // Consultation reschedule & 409 conflict
+    const b1 = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientName: 'Reschedule Alice',
+        clientEmail: 'rs-alice@test.ng',
+        title: 'Strategy Call',
+        date: '2027-01-12',
+        time: '10:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(b1.status, 201);
+    const b2 = await api('/api/consultations', {
+      method: 'POST',
+      token: founderToken,
+      body: {
+        clientName: 'Reschedule Bob',
+        clientEmail: 'rs-bob@test.ng',
+        title: 'Discovery Call',
+        date: '2027-01-12',
+        time: '11:00',
+        durationMinutes: 45,
+        consentGiven: true,
+      },
+    });
+    assert.equal(b2.status, 201);
+
+    const b1Id = (b1.json.consultation as { id: string; clientId: string }).id;
+    const b1ClientId = (b1.json.consultation as { id: string; clientId: string }).clientId;
+
+    // Moving b1 onto b2's occupied slot must return 409
+    const conflictRs = await api(`/api/consultations/${b1Id}`, {
+      method: 'PATCH',
+      token: founderToken,
+      body: { date: '2027-01-12', time: '11:00', durationMinutes: 45 },
+    });
+    assert.equal(conflictRs.status, 409);
+
+    // Moving b1 to an open slot succeeds
+    const okRs = await api(`/api/consultations/${b1Id}`, {
+      method: 'PATCH',
+      token: founderToken,
+      body: { date: '2027-01-12', time: '15:00', durationMinutes: 60 },
+    });
+    assert.equal(okRs.status, 200);
+    const moved = okRs.json.consultation as { time: string; durationMinutes: number };
+    assert.equal(moved.time, '15:00');
+    assert.equal(moved.durationMinutes, 60);
+
+    // Client notes persistence
+    const notesRes = await api(`/api/clients/${b1ClientId}`, {
+      method: 'PATCH',
+      token: founderToken,
+      body: { notes: 'Prefers afternoon WAT calls; Q1 retainer target.' },
+    });
+    assert.equal(notesRes.status, 200);
+    const updatedClient = notesRes.json.client as { notes: string };
+    assert.equal(updatedClient.notes, 'Prefers afternoon WAT calls; Q1 retainer target.');
+  });
+
+  it('blocks concurrent approve_send with different edited text atomically and marks expired leases uncertain on direct claim', async () => {
+    const nowIso = new Date().toISOString();
+    await dbMod.insertEnquiry({
+      id: 'enq-atomic-race',
+      clientId: 'cl-atomic-race',
+      clientName: 'Atomic Race Client',
+      clientEmail: 'atomic@race.test',
+      channel: 'website_form',
+      subject: 'Retainer pricing',
+      message: 'Please send pricing.',
+      category: 'service_info',
+      urgency: 'medium',
+      need: 'Pricing',
+      missingFields: [],
+      reasonBadge: 'Needs review',
+      status: 'needs_review',
+      confidence: 0.9,
+      aiRecommendation: 'Approve send',
+      draftReply: 'Draft A',
+      citations: [],
+      sensitiveAction: false,
+      promptInjectionFlag: false,
+      createdAt: nowIso,
+      handledBy: 'pending',
+      threadId: 'thr-atomic-race',
+    });
+
+    const originalFetch = globalThis.fetch;
+    process.env.EMAIL_API_KEY = 'test-provider-key';
+    process.env.EMAIL_FROM_ADDRESS = 'ops@blenconsult.com';
+    let providerCalls = 0;
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.resend.com/emails') {
+          providerCalls += 1;
+          await sendGate;
+          return new Response(JSON.stringify({ id: 'atomic-ok-1' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      // Two concurrent approve_send calls with DIFFERENT replyText (different SHA-256 digest keys)
+      const firstReq = api('/api/enquiries/enq-atomic-race/action', {
+        method: 'POST',
+        token: founderToken,
+        body: { action: 'approve_send', replyText: 'First edited reply version.' },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const secondRes = await api('/api/enquiries/enq-atomic-race/action', {
+        method: 'POST',
+        token: founderToken,
+        body: { action: 'approve_send', replyText: 'Second edited reply version!' },
+      });
+      assert.equal(secondRes.status, 409);
+      assert.equal(secondRes.json.code, 'DELIVERY_IN_FLIGHT');
+
+      releaseSend();
+      const firstRes = await firstReq;
+      assert.equal(firstRes.status, 200);
+      assert.equal(firstRes.json.deliveryStatus, 'sent');
+      assert.equal(providerCalls, 1);
+
+      // Third attempt with yet another edited reply must return 409 ALREADY_SENT
+      const thirdRes = await api('/api/enquiries/enq-atomic-race/action', {
+        method: 'POST',
+        token: founderToken,
+        body: { action: 'approve_send', replyText: 'Third edited reply version.' },
+      });
+      assert.equal(thirdRes.status, 409);
+      assert.equal(thirdRes.json.code, 'ALREADY_SENT');
+      assert.equal(providerCalls, 1);
+
+      // Direct claimOutboundDispatch on an expired 'sending' lease (without running recoverExpiredOutboxLeases first)
+      const directExpired = await dbMod.claimOutboundDispatch({
+        idempotencyKey: 'enq:enq-direct-exp:approve:v1',
+        entityType: 'enquiry',
+        entityId: 'enq-direct-exp',
+        recipientEmail: 'expired@direct.test',
+        subject: 'Expired direct test',
+        bodyText: 'Body',
+        senderName: 'BLEN',
+      });
+      assert.equal(directExpired.outcome, 'claimed');
+
+      const storeFile = path.join(tmpDir, 'blen-normalized.json');
+      const raw = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as {
+        outboundMessages: Array<{ idempotencyKey: string; leaseExpiresAt?: string }>;
+      };
+      for (const msg of raw.outboundMessages) {
+        if (msg.idempotencyKey === 'enq:enq-direct-exp:approve:v1') {
+          msg.leaseExpiresAt = new Date(Date.now() - 120_000).toISOString();
+        }
+      }
+      fs.writeFileSync(storeFile, JSON.stringify(raw, null, 2));
+      dbMod.reloadLocalStoreFromDisk();
+
+      const retrySameKey = await dbMod.claimOutboundDispatch({
+        idempotencyKey: 'enq:enq-direct-exp:approve:v1',
+        entityType: 'enquiry',
+        entityId: 'enq-direct-exp',
+        recipientEmail: 'expired@direct.test',
+        subject: 'Expired direct test',
+        bodyText: 'Body',
+        senderName: 'BLEN',
+      });
+      assert.equal(retrySameKey.outcome, 'uncertain');
+      assert.equal(retrySameKey.record.status, 'uncertain');
+
+      const retryDiffKey = await dbMod.claimOutboundDispatch({
+        idempotencyKey: 'enq:enq-direct-exp:approve:v2',
+        entityType: 'enquiry',
+        entityId: 'enq-direct-exp',
+        recipientEmail: 'expired@direct.test',
+        subject: 'Expired direct test',
+        bodyText: 'Different body',
+        senderName: 'BLEN',
+      });
+      assert.equal(retryDiffKey.outcome, 'uncertain');
+      assert.equal(retryDiffKey.blockedByOtherKey, true);
+    } finally {
+      releaseSend?.();
+      globalThis.fetch = originalFetch;
+      process.env.EMAIL_API_KEY = '';
+      process.env.EMAIL_FROM_ADDRESS = '';
+    }
+  });
 });
+
+

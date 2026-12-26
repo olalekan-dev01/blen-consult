@@ -19,6 +19,7 @@ interface OverviewViewProps {
   workspace: WorkspacePayload;
   onNavigate: (view: NavView, filter?: string) => void;
   onReview: (enquiry: EnquiryRecord, mode: 'review' | 'takeover') => void;
+  onOpenPublicForm?: () => void;
 }
 
 function formatRelativeLabel(iso: string): string {
@@ -66,8 +67,47 @@ function formatAuditTime(iso: string): string {
   return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-export function OverviewView({ workspace, onNavigate, onReview }: OverviewViewProps) {
+export function OverviewView({
+  workspace,
+  onNavigate,
+  onReview,
+  onOpenPublicForm,
+}: OverviewViewProps) {
   const { metrics, enquiries, consultations, auditEvents, health, settings } = workspace;
+  const [checklistDismissed, setChecklistDismissed] = React.useState(false);
+
+  const onboardingSteps = [
+    {
+      id: 'kb',
+      label: 'Add & approve knowledge docs',
+      done: health.approvedDocsCount > 0,
+      actionLabel: 'Open Knowledge Base',
+      onClick: () => onNavigate('knowledge'),
+    },
+    {
+      id: 'enq',
+      label: 'Submit a live enquiry',
+      done: enquiries.length > 0,
+      actionLabel: 'Open /enquire',
+      onClick: () => (onOpenPublicForm ? onOpenPublicForm() : onNavigate('inbox')),
+    },
+    {
+      id: 'booking',
+      label: 'Book a consultation slot',
+      done: consultations.length > 0,
+      actionLabel: 'Open Consultations',
+      onClick: () => onNavigate('consultations'),
+    },
+    {
+      id: 'bench',
+      label: 'Run the 60-enquiry benchmark',
+      done: Boolean(workspace.latestEvaluation || workspace.latestLiveEvaluation),
+      actionLabel: 'Open Automations',
+      onClick: () => onNavigate('automations', 'eval'),
+    },
+  ];
+  const completedSteps = onboardingSteps.filter((s) => s.done).length;
+  const showOnboarding = !checklistDismissed && completedSteps < onboardingSteps.length;
 
   const pendingItems = enquiries
     .filter((e) => e.status === 'needs_review' || e.status === 'escalated')
@@ -82,6 +122,58 @@ export function OverviewView({ workspace, onNavigate, onReview }: OverviewViewPr
 
   return (
     <div className="space-y-4">
+      {showOnboarding && (
+        <section
+          aria-label="Guided workspace setup"
+          className="rounded-2xl border border-[#C9DCFA] bg-[#F5F9FF] px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[15.5px] font-bold text-[#081A38]">
+                Getting started checklist ({completedSteps}/{onboardingSteps.length} complete)
+              </h2>
+              <p className="text-[12.5px] text-slate-600">
+                Complete these real workspace actions to activate grounded RAG answers, live KPIs, and evaluation reporting.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setChecklistDismissed(true)}
+              className="text-[12.5px] font-semibold text-slate-500 hover:text-slate-800"
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+            {onboardingSteps.map((step) => (
+              <button
+                key={step.id}
+                type="button"
+                onClick={step.onClick}
+                className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                  step.done
+                    ? 'border-[#C7E6D2] bg-[#EFFAF3] text-[#14532D]'
+                    : 'border-slate-200 bg-white text-slate-800 hover:border-[#0B63E5]'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold truncate">
+                    <CheckCircle2
+                      className={`h-4 w-4 shrink-0 ${step.done ? 'text-[#16A34A]' : 'text-slate-300'}`}
+                    />
+                    <span className="truncate">{step.label}</span>
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-slate-500">
+                    {step.done ? 'Completed' : step.actionLabel}
+                  </div>
+                </div>
+                {!step.done && <ArrowRight className="h-3.5 w-3.5 text-[#0B63E5] shrink-0" />}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 4 KPI Summary Cards matching uploaded mockup (Zero-Mock: real DB values only) */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5" aria-label="Operations summary metrics">
         {/* Handled automatically */}

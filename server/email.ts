@@ -20,9 +20,12 @@ export type SendEmailResult =
     }
   | {
       ok: false;
-      status: 'not_configured' | 'in_flight' | 'uncertain' | 'failed';
+      status: 'not_configured' | 'in_flight' | 'uncertain' | 'suppressed' | 'already_sent' | 'failed';
       error: string;
       uncertain?: boolean;
+      blockedBeforeSend?: boolean;
+      blockedByOtherKey?: boolean;
+      outboxMessageId?: string;
     };
 
 function resolveEmailEndpoint(): string | null {
@@ -163,6 +166,7 @@ export async function dispatchEmailWithOutbox(params: {
   text: string;
   senderName: string;
   replyTo?: string;
+  blockIfOtherEntityActive?: boolean;
 }): Promise<SendEmailResult & { deduplicated?: boolean }> {
   const claim = await claimOutboundDispatch({
     idempotencyKey: params.idempotencyKey,
@@ -172,9 +176,20 @@ export async function dispatchEmailWithOutbox(params: {
     subject: params.subject,
     bodyText: params.text,
     senderName: params.senderName,
+    blockIfOtherEntityActive: params.blockIfOtherEntityActive,
   });
 
   if (claim.outcome === 'already_accepted') {
+    if (claim.blockedByOtherKey) {
+      return {
+        ok: false,
+        status: 'already_sent',
+        error: `An outbound reply for this record was already accepted by the email provider (${claim.record.providerId ?? claim.record.id}).`,
+        blockedBeforeSend: true,
+        blockedByOtherKey: true,
+        outboxMessageId: claim.record.id,
+      };
+    }
     return {
       ok: true,
       status: 'sent',
@@ -189,6 +204,19 @@ export async function dispatchEmailWithOutbox(params: {
       ok: false,
       status: 'in_flight',
       error: 'Dispatch is already in progress by another worker; duplicate send blocked.',
+      blockedBeforeSend: true,
+      blockedByOtherKey: claim.blockedByOtherKey,
+      outboxMessageId: claim.record.id,
+    };
+  }
+
+  if (claim.outcome === 'suppressed') {
+    return {
+      ok: false,
+      status: 'suppressed',
+      error: claim.record.error || 'Outbound message was suppressed before dispatch.',
+      blockedBeforeSend: true,
+      outboxMessageId: claim.record.id,
     };
   }
 
@@ -198,7 +226,11 @@ export async function dispatchEmailWithOutbox(params: {
       status: 'uncertain',
       uncertain: true,
       error:
+        claim.record.error ||
         'Previous dispatch ended in an uncertain state after network timeout; verify provider logs before re-sending.',
+      blockedBeforeSend: true,
+      blockedByOtherKey: claim.blockedByOtherKey,
+      outboxMessageId: claim.record.id,
     };
   }
 

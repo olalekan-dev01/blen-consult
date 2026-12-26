@@ -1,5 +1,14 @@
-import React, { useMemo, useState } from 'react';
-import { Ban, CheckCircle2, Search, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Ban,
+  Calendar,
+  CheckCircle2,
+  Mail,
+  RefreshCw,
+  Save,
+  Search,
+  X,
+} from 'lucide-react';
 import type { ClientRecord, PipelineStage, WorkspacePayload } from '../types';
 
 interface ClientsViewProps {
@@ -26,10 +35,33 @@ const STAGE_TABS: Array<{ id: string; label: string }> = [
   { id: 'opted_out', label: 'Opted out' },
 ];
 
+type TimelineEntry = {
+  id: string;
+  kind: 'enquiry' | 'consultation' | 'followup';
+  timestamp: string;
+  title: string;
+  detail: string;
+  meta: string;
+};
+
+function formatTimelineDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function ClientsView({ workspace, initialStage, onUpdateClient }: ClientsViewProps) {
   const [stageFilter, setStageFilter] = useState(initialStage || 'all');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ClientRecord | null>(null);
+  const [notesDraft, setNotesDraft] = useState('');
+  const [savingNotes, setSavingNotes] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -49,6 +81,66 @@ export function ClientsView({ workspace, initialStage, onUpdateClient }: Clients
   const activeClient = selected
     ? workspace.clients.find((c) => c.id === selected.id) ?? selected
     : null;
+
+  useEffect(() => {
+    setNotesDraft(activeClient?.notes ?? '');
+  }, [activeClient?.id, activeClient?.notes]);
+
+  const timeline = useMemo<TimelineEntry[]>(() => {
+    if (!activeClient) return [];
+    const emailLower = activeClient.email.trim().toLowerCase();
+    const entries: TimelineEntry[] = [];
+
+    for (const e of workspace.enquiries) {
+      if (e.clientId === activeClient.id || e.clientEmail.trim().toLowerCase() === emailLower) {
+        entries.push({
+          id: `enq-${e.id}`,
+          kind: 'enquiry',
+          timestamp: e.createdAt,
+          title: e.subject,
+          detail: e.message,
+          meta: `${e.channel.replace('_', ' ')} · ${e.status.replace(/_/g, ' ')}`,
+        });
+      }
+    }
+
+    for (const c of workspace.consultations) {
+      if (c.clientId === activeClient.id || c.clientEmail.trim().toLowerCase() === emailLower) {
+        entries.push({
+          id: `con-${c.id}`,
+          kind: 'consultation',
+          timestamp: `${c.date}T${c.time}:00`,
+          title: `${c.title} (${c.durationMinutes} min)`,
+          detail: `Scheduled for ${c.date} at ${c.time} WAT · ${c.bookedAutomatically ? 'Automated' : 'Manual founder'}`,
+          meta: `Status: ${c.status.replace(/_/g, ' ')} · ${c.reminderSent ? 'Reminder accepted' : 'Reminder pending'}`,
+        });
+      }
+    }
+
+    for (const f of workspace.followUps) {
+      if (f.clientId === activeClient.id || f.clientEmail.trim().toLowerCase() === emailLower) {
+        entries.push({
+          id: `fu-${f.id}`,
+          kind: 'followup',
+          timestamp: f.lastSentAt || f.createdAt,
+          title: f.subject,
+          detail: f.draftMessage,
+          meta: `Attempt ${f.unansweredCount}/${f.maxAttempts} · ${f.status}${f.stopReason ? ` (${f.stopReason})` : ''}`,
+        });
+      }
+    }
+
+    return entries.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  }, [activeClient, workspace.enquiries, workspace.consultations, workspace.followUps]);
+
+  const notesDirty = activeClient ? notesDraft !== (activeClient.notes ?? '') : false;
+
+  async function handleSaveNotes() {
+    if (!activeClient) return;
+    setSavingNotes(true);
+    await onUpdateClient(activeClient.id, { notes: notesDraft.trim() });
+    setSavingNotes(false);
+  }
 
   return (
     <div className="space-y-5">
@@ -152,7 +244,7 @@ export function ClientsView({ workspace, initialStage, onUpdateClient }: Clients
           aria-modal="true"
           aria-labelledby="client-drawer-title"
         >
-          <div className="flex h-full w-full max-w-md flex-col bg-white shadow-2xl border-l border-slate-200">
+          <div className="flex h-full w-full max-w-lg flex-col bg-white shadow-2xl border-l border-slate-200">
             <div className="flex items-start justify-between border-b border-slate-100 px-6 py-5">
               <div>
                 <h2 id="client-drawer-title" className="text-[19px] font-bold text-[#081A38]">
@@ -181,7 +273,11 @@ export function ClientsView({ workspace, initialStage, onUpdateClient }: Clients
                 <div>
                   <div className="text-[12px] text-slate-500">NDPA consent</div>
                   <div className="font-semibold text-slate-900 mt-0.5">
-                    {activeClient.optedOut ? 'Opted out (Do not contact)' : activeClient.consentGiven ? 'Recorded' : 'Missing'}
+                    {activeClient.optedOut
+                      ? 'Opted out (Do not contact)'
+                      : activeClient.consentGiven
+                        ? 'Recorded'
+                        : 'Missing'}
                   </div>
                 </div>
               </div>
@@ -205,19 +301,76 @@ export function ClientsView({ workspace, initialStage, onUpdateClient }: Clients
                 </select>
               </div>
 
+              {/* Editable internal notes */}
               <div>
-                <h3 className="text-[13px] font-semibold text-slate-700">Interaction history</h3>
-                <ul className="mt-2 space-y-2">
-                  {workspace.enquiries
-                    .filter((e) => e.clientId === activeClient.id)
-                    .map((e) => (
-                      <li key={e.id} className="rounded-xl border border-slate-200 px-3.5 py-2.5">
-                        <div className="font-semibold text-slate-900">{e.subject}</div>
-                        <div className="text-[12.5px] text-slate-600 mt-0.5">{e.message}</div>
+                <label htmlFor="client-notes" className="block text-[13px] font-semibold text-slate-700">
+                  Internal team notes
+                </label>
+                <textarea
+                  id="client-notes"
+                  rows={3}
+                  value={notesDraft}
+                  onChange={(e) => setNotesDraft(e.target.value)}
+                  placeholder="Add call takeaways, context, budget constraints, or next steps..."
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-[13.5px] focus:border-[#0B63E5] outline-none"
+                />
+                <div className="mt-2 flex items-center justify-between">
+                  <span className="text-[12px] text-slate-500">
+                    {notesDirty ? 'Unsaved changes' : 'Saved to client record'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!notesDirty || savingNotes}
+                    onClick={handleSaveNotes}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B63E5] px-3 py-1.5 text-[12.5px] font-semibold text-white hover:bg-[#0952BF] disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingNotes ? 'Saving...' : 'Save notes'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Unified chronological timeline */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[13px] font-semibold text-slate-700">
+                    Unified timeline ({timeline.length})
+                  </h3>
+                  <span className="text-[11.5px] text-slate-500">Enquiries, bookings &amp; follow-ups</span>
+                </div>
+                <ul className="mt-2.5 space-y-2.5">
+                  {timeline.map((item) => {
+                    const icon =
+                      item.kind === 'consultation' ? (
+                        <Calendar className="h-3.5 w-3.5 text-[#1D6CE0]" />
+                      ) : item.kind === 'followup' ? (
+                        <RefreshCw className="h-3.5 w-3.5 text-[#9A5B00]" />
+                      ) : (
+                        <Mail className="h-3.5 w-3.5 text-[#166534]" />
+                      );
+                    const badge =
+                      item.kind === 'consultation'
+                        ? 'Consultation'
+                        : item.kind === 'followup'
+                          ? 'Follow-up'
+                          : 'Enquiry';
+                    return (
+                      <li key={item.id} className="rounded-xl border border-slate-200 px-3.5 py-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-500">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                            {icon}
+                            {badge}
+                          </span>
+                          <span className="tabular-nums">{formatTimelineDate(item.timestamp)}</span>
+                        </div>
+                        <div className="font-semibold text-slate-900 mt-1">{item.title}</div>
+                        <div className="text-[12.5px] text-slate-600 mt-0.5 line-clamp-3">{item.detail}</div>
+                        <div className="text-[11.5px] text-slate-500 mt-1 capitalize">{item.meta}</div>
                       </li>
-                    ))}
-                  {workspace.enquiries.filter((e) => e.clientId === activeClient.id).length === 0 && (
-                    <li className="text-slate-500">No logged enquiries yet.</li>
+                    );
+                  })}
+                  {timeline.length === 0 && (
+                    <li className="text-slate-500 py-2">No recorded interactions yet.</li>
                   )}
                 </ul>
               </div>

@@ -9,12 +9,16 @@ import {
   evaluateFollowUpRule,
   findDuplicateEnquiry,
   getAvailableSlotsForDate,
+  getBusinessDateInWAT,
+  getMinutesUntilConsultationWAT,
+  isConsultationWithinReminderWindow,
   isPermittedBusinessSlot,
   isSlotAvailable,
   isValidCalendarDate,
   resolveAllowedAccessLevels,
   retrieveApprovedDocs,
   verifyDraftClaimsAgainstCitations,
+  verifyOperationalClaimsAgainstSnapshot,
 } from './domain';
 import type { KnowledgeDoc } from '../types';
 
@@ -348,4 +352,54 @@ test('verifyDraftClaimsAgainstCitations flags unverified pricing/discounts, unau
   assert.equal(missingCitation.grounded, false);
   assert.equal(missingCitation.violation, 'no_approved_citation');
 });
+
+test('WAT date and consultation reminder window enforce strict 0 < minutes <= 24h window', () => {
+  // 2026-12-21T23:30:00Z is already 2026-12-22 00:30 WAT (UTC+1)
+  assert.equal(getBusinessDateInWAT(new Date('2026-12-21T23:30:00Z')), '2026-12-22');
+
+  const now = new Date('2026-12-22T12:00:00+01:00');
+  assert.equal(getMinutesUntilConsultationWAT('2026-12-22', '14:00', now), 120);
+  assert.equal(isConsultationWithinReminderWindow('2026-12-22', '14:00', now, 24), true);
+  // Already passed earlier today
+  assert.equal(isConsultationWithinReminderWindow('2026-12-22', '10:00', now, 24), false);
+  // Exactly at start time
+  assert.equal(isConsultationWithinReminderWindow('2026-12-22', '12:00', now, 24), false);
+  // More than 24h in future
+  assert.equal(isConsultationWithinReminderWindow('2026-12-23', '14:00', now, 24), false);
+  // Tomorrow morning (within 24h)
+  assert.equal(isConsultationWithinReminderWindow('2026-12-23', '09:00', now, 24), true);
+});
+
+test('getAvailableSlotsForDate respects custom duration and working hours window', () => {
+  const slots120 = getAvailableSlotsForDate('2026-12-21', [], 120, '09:00', '17:00');
+  assert.ok(slots120.includes('15:00'));
+  assert.ok(!slots120.includes('15:30'));
+  assert.ok(!slots120.includes('16:00'));
+
+  const restrictedHours = getAvailableSlotsForDate('2026-12-21', [], 45, '10:00', '14:00');
+  assert.ok(!restrictedHours.includes('09:00'));
+  assert.ok(restrictedHours.includes('10:00'));
+  assert.ok(!restrictedHours.includes('15:00'));
+});
+
+test('verifyOperationalClaimsAgainstSnapshot allows snapshot numbers and flags fabricated figures', () => {
+  const opsSummary =
+    'Pending decisions: 2 (1 high priority). Consultations today: 1. Follow-ups on time: 80%. Pipeline: 3 new enquiries, 1 booked, 2 awaiting follow-up, 4 active clients.';
+
+  const good = verifyOperationalClaimsAgainstSnapshot({
+    answer: 'You have 2 pending decisions (1 high priority) and 1 consultation today.',
+    opsSummary,
+    citations: [],
+  });
+  assert.equal(good.grounded, true);
+
+  const fabricated = verifyOperationalClaimsAgainstSnapshot({
+    answer: 'You have 99 pending decisions and ₦500,000 in overdue retainers.',
+    opsSummary,
+    citations: [],
+  });
+  assert.equal(fabricated.grounded, false);
+  assert.ok(fabricated.violation);
+});
+
 

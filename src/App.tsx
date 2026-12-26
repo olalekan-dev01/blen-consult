@@ -302,7 +302,9 @@ export default function App() {
         reject: 'Draft rejected.',
         escalate: 'Enquiry kept in escalated queue.',
       };
-      const isErr = action === 'approve_send' && json.deliveryStatus === 'failed';
+      const isErr =
+        action === 'approve_send' &&
+        (json.deliveryStatus === 'failed' || json.deliveryStatus === 'uncertain');
       showToast(msgs[action], isErr ? 'err' : 'ok');
     } catch (err) {
       showToast((err as Error)?.message ?? 'Could not complete action.', 'err');
@@ -400,6 +402,27 @@ export default function App() {
     }
   }
 
+  async function handleRescheduleConsultation(
+    id: string,
+    payload: { date: string; time: string; durationMinutes: number }
+  ): Promise<boolean> {
+    try {
+      const res = await authFetch(`/api/consultations/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Reschedule failed.');
+      setWorkspace(json.workspace);
+      showToast(`Consultation moved to ${payload.date} at ${payload.time}.`);
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Reschedule conflict.', 'err');
+      return false;
+    }
+  }
+
   async function handleFollowUpAction(id: string, action: 'send' | 'mark_replied' | 'opt_out') {
     try {
       const res = await authFetch(`/api/followups/${encodeURIComponent(id)}/action`, {
@@ -412,10 +435,33 @@ export default function App() {
       setWorkspace(json.workspace);
       showToast(
         json.deliveryMessage || json.rule?.reason || 'Follow-up updated.',
-        json.deliveryStatus === 'failed' ? 'err' : 'ok'
+        json.deliveryStatus === 'failed' || json.deliveryStatus === 'uncertain' ? 'err' : 'ok'
       );
     } catch (err) {
       showToast((err as Error)?.message ?? 'Follow-up action failed.', 'err');
+    }
+  }
+
+  async function handleReconcileOutbox(
+    id: string,
+    payload: {
+      resolution: 'confirm_sent' | 'confirm_not_sent_retry' | 'suppress';
+      note: string;
+      providerId?: string;
+    }
+  ) {
+    try {
+      const res = await authFetch(`/api/outbox/${encodeURIComponent(id)}/reconcile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Reconciliation failed.');
+      setWorkspace(json.workspace);
+      showToast(`Outbox message reconciled (${payload.resolution.replace(/_/g, ' ')}).`);
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Outbox reconciliation failed.', 'err');
     }
   }
 
@@ -480,6 +526,79 @@ export default function App() {
       showToast(`Document marked ${approvalStatus}.`);
     } catch (err) {
       showToast((err as Error)?.message ?? 'Update failed.', 'err');
+    }
+  }
+
+  async function handleEditKnowledgeDoc(
+    id: string,
+    payload: {
+      title: string;
+      source: string;
+      category: string;
+      owner: string;
+      version: string;
+      approvalStatus: DocApprovalStatus;
+      accessLevel: 'public' | 'internal' | 'founder_only';
+      content: string;
+    }
+  ): Promise<boolean> {
+    try {
+      const res = await authFetch(`/api/knowledge/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not update document.');
+      setWorkspace(json.workspace);
+      showToast('Knowledge document updated.');
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not update document.', 'err');
+      return false;
+    }
+  }
+
+  async function handleDeleteKnowledgeDoc(id: string) {
+    try {
+      const res = await authFetch(`/api/knowledge/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not delete document.');
+      setWorkspace(json.workspace);
+      showToast('Knowledge document deleted.');
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Could not delete document.', 'err');
+    }
+  }
+
+  async function handleBulkImportKnowledgeDocs(
+    docs: Array<{
+      title: string;
+      source: string;
+      category: string;
+      owner: string;
+      version: string;
+      approvalStatus: DocApprovalStatus;
+      accessLevel: 'public' | 'internal' | 'founder_only';
+      content: string;
+    }>
+  ): Promise<boolean> {
+    try {
+      const res = await authFetch('/api/knowledge/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ docs }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Bulk import failed.');
+      setWorkspace(json.workspace);
+      showToast(`Imported ${json.importedCount} knowledge document(s).`);
+      return true;
+    } catch (err) {
+      showToast((err as Error)?.message ?? 'Bulk import failed.', 'err');
+      return false;
     }
   }
 
@@ -819,6 +938,7 @@ export default function App() {
             workspace={workspace}
             onNavigate={handleNavigate}
             onReview={(enquiry, mode) => setReviewState({ enquiry, mode })}
+            onOpenPublicForm={() => navigatePath('/enquire')}
           />
         )}
         {activeView === 'inbox' && (
@@ -840,6 +960,7 @@ export default function App() {
           <ConsultationsView
             workspace={workspace}
             onBook={handleBookConsultation}
+            onReschedule={handleRescheduleConsultation}
             onUpdateStatus={handleConsultationStatus}
           />
         )}
@@ -848,12 +969,16 @@ export default function App() {
             workspace={workspace}
             onAction={handleFollowUpAction}
             onRunTick={handleRunFollowUpTick}
+            onReconcileOutbox={handleReconcileOutbox}
           />
         )}
         {activeView === 'knowledge' && (
           <KnowledgeView
             workspace={workspace}
             onAddDoc={handleAddKnowledgeDoc}
+            onEditDoc={handleEditKnowledgeDoc}
+            onDeleteDoc={handleDeleteKnowledgeDoc}
+            onBulkImportDocs={handleBulkImportKnowledgeDocs}
             onUpdateStatus={handleUpdateKnowledgeStatus}
             onAskAssistant={handleAskAssistant}
           />

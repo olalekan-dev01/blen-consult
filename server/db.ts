@@ -3,7 +3,8 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { SESSION_TTL_MS } from './auth';
 import { runDatabaseMigrations } from './migrations';
-import { isSlotAvailable } from '../src/lib/domain';
+import { randomBytes } from 'node:crypto';
+import { getBusinessDateInWAT, isSlotAvailable } from '../src/lib/domain';
 import type {
   AppSettings,
   AuditEvent,
@@ -77,7 +78,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   emailSenderName: 'BLEN Consult Operations',
   workingHoursStart: '09:00',
   workingHoursEnd: '17:00',
-  businessDate: new Date().toISOString().slice(0, 10),
+  businessDate: getBusinessDateInWAT(),
 };
 
 const DEFAULT_BASELINE: BaselineMetrics = {
@@ -289,6 +290,8 @@ function mapFollowUpRow(row: Record<string, unknown>): FollowUpRecord {
     stopReason: row.stop_reason ? String(row.stop_reason) : undefined,
     deliveryProviderId: row.delivery_provider_id ? String(row.delivery_provider_id) : undefined,
     deliveryError: row.delivery_error ? String(row.delivery_error) : undefined,
+    claimToken: row.claim_token ? String(row.claim_token) : undefined,
+    claimExpiresAt: row.claim_expires_at ? toIso(row.claim_expires_at) : undefined,
     createdAt: toIso(row.created_at),
   };
 }
@@ -375,7 +378,7 @@ function mapSettingsRow(row: Record<string, unknown>): AppSettings {
     emailSenderName: String(row.email_sender_name),
     workingHoursStart: String(row.working_hours_start),
     workingHoursEnd: String(row.working_hours_end),
-    businessDate: new Date().toISOString().slice(0, 10),
+    businessDate: getBusinessDateInWAT(),
   };
 }
 
@@ -749,7 +752,7 @@ export async function loadWorkspaceData(): Promise<WorkspaceData> {
       localStore.evaluationRuns.find((r) => r.mode !== 'gemini_live') ?? null,
     latestLiveEvaluation:
       localStore.evaluationRuns.find((r) => r.mode === 'gemini_live') ?? null,
-    settings: { ...localStore.settings, businessDate: new Date().toISOString().slice(0, 10) },
+    settings: { ...localStore.settings, businessDate: getBusinessDateInWAT() },
     baseline: { ...localStore.baseline },
   };
 }
@@ -1025,17 +1028,41 @@ export async function bookConsultationTransactional(input: {
         throw conflictErr;
       }
 
-      const clientRes = await pgClient.query(
-        `SELECT * FROM clients
-         WHERE ($1::text IS NOT NULL AND id = $1) OR LOWER(email) = $2
-         ORDER BY updated_at DESC
-         LIMIT 1`,
-        [input.clientId ?? null, normalizedEmail]
-      );
+      let clientRecord: ClientRecord | null = null;
+      if (input.clientId) {
+        const byIdRes = await pgClient.query('SELECT * FROM clients WHERE id = $1 LIMIT 1 FOR UPDATE', [
+          input.clientId,
+        ]);
+        if (byIdRes.rows.length === 0) {
+          const notFoundErr = new Error(
+            `Client ID "${input.clientId}" was not found.`
+          ) as Error & { statusCode?: number };
+          notFoundErr.statusCode = 404;
+          throw notFoundErr;
+        }
+        const matched = mapClientRow(byIdRes.rows[0]);
+        if (matched.email.toLowerCase() !== normalizedEmail) {
+          const mismatchErr = new Error(
+            'Supplied clientId does not match the provided email address.'
+          ) as Error & { statusCode?: number };
+          mismatchErr.statusCode = 400;
+          throw mismatchErr;
+        }
+        clientRecord = matched;
+      } else {
+        const byEmailRes = await pgClient.query(
+          'SELECT * FROM clients WHERE LOWER(email) = $1 LIMIT 1 FOR UPDATE',
+          [normalizedEmail]
+        );
+        if (byEmailRes.rows.length > 0) {
+          clientRecord = mapClientRow(byEmailRes.rows[0]);
+        }
+      }
 
-      let clientRecord: ClientRecord;
-      if (clientRes.rows.length > 0) {
-        clientRecord = mapClientRow(clientRes.rows[0]);
+      if (clientRecord) {
+        await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [
+          clientRecord.email.toLowerCase(),
+        ]);
         if (!clientRecord.optedOut) {
           clientRecord.stage = 'consultation_booked';
           clientRecord.updatedAt = now;
@@ -1045,6 +1072,9 @@ export async function bookConsultationTransactional(input: {
           );
         }
       } else {
+        await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [
+          normalizedEmail,
+        ]);
         if (!input.consentGiven) {
           const consentErr = new Error(
             'NDPA 2023 consent confirmation is required when booking a consultation for a new contact.'
@@ -1134,9 +1164,24 @@ export async function bookConsultationTransactional(input: {
       await pgClient.query(
         `UPDATE follow_ups
          SET status = 'stopped_converted',
-             stop_reason = 'Consultation booked. Automated follow-up stopped.'
-         WHERE client_id = $1 AND status IN ('due', 'scheduled')`,
-        [clientRecord.id]
+             stop_reason = 'Consultation booked. Automated follow-up stopped.',
+             claim_token = NULL,
+             claim_expires_at = NULL
+         WHERE (client_id = $1 OR LOWER(client_email) = $2)
+           AND status IN ('due', 'scheduled', 'sending')`,
+        [clientRecord.id, clientRecord.email.toLowerCase()]
+      );
+
+      await pgClient.query(
+        `UPDATE outbound_messages
+         SET status = 'suppressed',
+             error = 'Suppressed automatically because a consultation was booked.',
+             lease_expires_at = NULL,
+             updated_at = $2::timestamptz
+         WHERE LOWER(recipient_email) = $1
+           AND entity_type = 'followup'
+           AND status IN ('pending', 'not_configured')`,
+        [clientRecord.email.toLowerCase(), now]
       );
 
       await pgClient.query('COMMIT');
@@ -1158,11 +1203,27 @@ export async function bookConsultationTransactional(input: {
     throw err;
   }
 
-  let clientRecord = localStore.clients.find(
-    (c) =>
-      (input.clientId && c.id === input.clientId) ||
-      c.email.toLowerCase() === normalizedEmail
-  );
+  let clientRecord: ClientRecord | undefined;
+  if (input.clientId) {
+    const byId = localStore.clients.find((c) => c.id === input.clientId);
+    if (!byId) {
+      const notFoundErr = new Error(`Client ID "${input.clientId}" was not found.`) as Error & {
+        statusCode?: number;
+      };
+      notFoundErr.statusCode = 404;
+      throw notFoundErr;
+    }
+    if (byId.email.toLowerCase() !== normalizedEmail) {
+      const mismatchErr = new Error(
+        'Supplied clientId does not match the provided email address.'
+      ) as Error & { statusCode?: number };
+      mismatchErr.statusCode = 400;
+      throw mismatchErr;
+    }
+    clientRecord = byId;
+  } else {
+    clientRecord = localStore.clients.find((c) => c.email.toLowerCase() === normalizedEmail);
+  }
 
   if (!clientRecord) {
     if (!input.consentGiven) {
@@ -1211,9 +1272,26 @@ export async function bookConsultationTransactional(input: {
   localStore.consultations.push(consultation);
 
   for (const fu of localStore.followUps) {
-    if (fu.clientId === clientRecord.id && (fu.status === 'due' || fu.status === 'scheduled')) {
+    if (
+      (fu.clientId === clientRecord.id || fu.clientEmail.toLowerCase() === clientRecord.email.toLowerCase()) &&
+      (fu.status === 'due' || fu.status === 'scheduled' || fu.status === 'sending')
+    ) {
       fu.status = 'stopped_converted';
       fu.stopReason = 'Consultation booked. Automated follow-up stopped.';
+      fu.claimToken = undefined;
+      fu.claimExpiresAt = undefined;
+    }
+  }
+  for (const msg of localStore.outboundMessages) {
+    if (
+      msg.recipientEmail.toLowerCase() === clientRecord.email.toLowerCase() &&
+      msg.entityType === 'followup' &&
+      (msg.status === 'pending' || msg.status === 'not_configured')
+    ) {
+      msg.status = 'suppressed';
+      msg.error = 'Suppressed automatically because a consultation was booked.';
+      msg.leaseExpiresAt = undefined;
+      msg.updatedAt = now;
     }
   }
 
@@ -1246,6 +1324,107 @@ export async function updateConsultationStatus(
   const item = localStore.consultations.find((c) => c.id === id);
   if (!item) return null;
   item.status = status;
+  persistLocalStore();
+  return item;
+}
+
+export async function rescheduleConsultationTransactional(input: {
+  id: string;
+  date: string;
+  time: string;
+  durationMinutes: number;
+}): Promise<ConsultationRecord | null> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const existingRes = await pgClient.query(
+        'SELECT * FROM consultations WHERE id = $1 FOR UPDATE',
+        [input.id]
+      );
+      if (existingRes.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return null;
+      }
+      const existing = mapConsultationRow(existingRes.rows[0]);
+      if (existing.status === 'cancelled' || existing.status === 'completed') {
+        const err = new Error(
+          `Cannot reschedule a ${existing.status} consultation.`
+        ) as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      const lockDates = Array.from(new Set([existing.date, input.date])).sort();
+      for (const lockDate of lockDates) {
+        await pgClient.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `consultation_slot:${lockDate}`,
+        ]);
+      }
+      const activeRes = await pgClient.query(
+        `SELECT date, time, duration_minutes, status FROM consultations
+         WHERE date = $1 AND status <> 'cancelled' AND id <> $2`,
+        [input.date, input.id]
+      );
+      const activeForDate = activeRes.rows.map((r) => ({
+        date: String(r.date),
+        time: String(r.time),
+        durationMinutes: Number(r.duration_minutes ?? 45),
+        status: r.status as ConsultationRecord['status'],
+      }));
+      if (!isSlotAvailable(input.date, input.time, activeForDate, input.durationMinutes)) {
+        const conflictErr = new Error(
+          `Slot ${input.date} at ${input.time} overlaps an existing consultation.`
+        ) as Error & { code?: string };
+        conflictErr.code = '23505';
+        throw conflictErr;
+      }
+      const movedSlot = existing.date !== input.date || existing.time !== input.time;
+      const updatedRes = await pgClient.query(
+        `UPDATE consultations
+         SET date = $2,
+             time = $3,
+             duration_minutes = $4,
+             reminder_sent = CASE WHEN $5 THEN FALSE ELSE reminder_sent END,
+             status = CASE WHEN status = 'on_track' AND $5 THEN 'upcoming' ELSE status END
+         WHERE id = $1
+         RETURNING *`,
+        [input.id, input.date, input.time, input.durationMinutes, movedSlot]
+      );
+      await pgClient.query('COMMIT');
+      return mapConsultationRow(updatedRes.rows[0]);
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  const item = localStore.consultations.find((c) => c.id === input.id);
+  if (!item) return null;
+  if (item.status === 'cancelled' || item.status === 'completed') {
+    const err = new Error(
+      `Cannot reschedule a ${item.status} consultation.`
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+  const otherConsultations = localStore.consultations.filter((c) => c.id !== input.id);
+  if (!isSlotAvailable(input.date, input.time, otherConsultations, input.durationMinutes)) {
+    const conflictErr = new Error(
+      `Slot ${input.date} at ${input.time} overlaps an existing consultation.`
+    ) as Error & { code?: string };
+    conflictErr.code = '23505';
+    throw conflictErr;
+  }
+  const movedSlot = item.date !== input.date || item.time !== input.time;
+  item.date = input.date;
+  item.time = input.time;
+  item.durationMinutes = input.durationMinutes;
+  if (movedSlot) {
+    item.reminderSent = false;
+    if (item.status === 'on_track') item.status = 'upcoming';
+  }
   persistLocalStore();
   return item;
 }
@@ -1316,24 +1495,905 @@ export async function updateFollowUp(fu: FollowUpRecord): Promise<void> {
 export async function stopOpenFollowUpsForClient(
   clientId: string,
   status: 'stopped_optout' | 'stopped_converted',
-  stopReason: string
-): Promise<void> {
+  stopReason: string,
+  clientEmail?: string
+): Promise<number> {
+  const nowIso = new Date().toISOString();
   if (databaseMode === 'neon_postgres' && pool) {
-    await pool.query(
-      `UPDATE follow_ups
-       SET status = $2, stop_reason = $3
-       WHERE client_id = $1 AND status IN ('due', 'scheduled')`,
-      [clientId, status, stopReason]
-    );
-    return;
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      let resolvedEmail = clientEmail?.trim().toLowerCase() || '';
+      if (!resolvedEmail) {
+        const cliRes = await pgClient.query('SELECT email FROM clients WHERE id = $1 LIMIT 1', [clientId]);
+        resolvedEmail = cliRes.rows[0]?.email ? String(cliRes.rows[0].email).toLowerCase() : '';
+      }
+      if (resolvedEmail) {
+        await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [
+          resolvedEmail,
+        ]);
+      }
+      const fuRes = await pgClient.query(
+        `UPDATE follow_ups
+         SET status = $2, stop_reason = $3, claim_token = NULL, claim_expires_at = NULL
+         WHERE (client_id = $1 OR ($4 <> '' AND LOWER(client_email) = $4))
+           AND status IN ('due', 'scheduled', 'sending')`,
+        [clientId, status, stopReason, resolvedEmail]
+      );
+      if (resolvedEmail) {
+        const suppressTypes =
+          status === 'stopped_optout' ? "('followup', 'consultation_reminder')" : "('followup')";
+        await pgClient.query(
+          `UPDATE outbound_messages
+           SET status = 'suppressed',
+               error = $2,
+               lease_expires_at = NULL,
+               updated_at = $3::timestamptz
+           WHERE LOWER(recipient_email) = $1
+             AND entity_type IN ${suppressTypes}
+             AND status IN ('pending', 'not_configured')`,
+          [resolvedEmail, stopReason, nowIso]
+        );
+      }
+      await pgClient.query('COMMIT');
+      return fuRes.rowCount ?? 0;
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
   }
+  const resolvedEmail =
+    clientEmail?.trim().toLowerCase() ||
+    localStore.clients.find((c) => c.id === clientId)?.email.toLowerCase() ||
+    '';
+  let stopped = 0;
   for (const fu of localStore.followUps) {
-    if (fu.clientId === clientId && (fu.status === 'due' || fu.status === 'scheduled')) {
+    if (
+      (fu.clientId === clientId || (resolvedEmail && fu.clientEmail.toLowerCase() === resolvedEmail)) &&
+      (fu.status === 'due' || fu.status === 'scheduled' || fu.status === 'sending')
+    ) {
       fu.status = status;
       fu.stopReason = stopReason;
+      fu.claimToken = undefined;
+      fu.claimExpiresAt = undefined;
+      stopped += 1;
+    }
+  }
+  if (resolvedEmail) {
+    for (const msg of localStore.outboundMessages) {
+      const matchesType =
+        status === 'stopped_optout'
+          ? msg.entityType === 'followup' || msg.entityType === 'consultation_reminder'
+          : msg.entityType === 'followup';
+      if (
+        matchesType &&
+        msg.recipientEmail.toLowerCase() === resolvedEmail &&
+        (msg.status === 'pending' || msg.status === 'not_configured')
+      ) {
+        msg.status = 'suppressed';
+        msg.error = stopReason;
+        msg.leaseExpiresAt = undefined;
+        msg.updatedAt = nowIso;
+      }
     }
   }
   persistLocalStore();
+  return stopped;
+}
+
+export async function optOutClientTransactional(clientId: string, notes?: string): Promise<ClientRecord | null> {
+  const nowIso = new Date().toISOString();
+  const stopReason = 'Contact opted out. Automated outreach permanently stopped.';
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const cliRes = await pgClient.query('SELECT * FROM clients WHERE id = $1 LIMIT 1 FOR UPDATE', [
+        clientId,
+      ]);
+      if (cliRes.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return null;
+      }
+      const client = mapClientRow(cliRes.rows[0]);
+      const email = client.email.toLowerCase();
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [email]);
+      client.optedOut = true;
+      client.optedOutAt = nowIso;
+      client.stage = 'opted_out';
+      client.updatedAt = nowIso;
+      if (typeof notes === 'string') client.notes = notes;
+      await pgClient.query(
+        `UPDATE clients SET opted_out = TRUE, opted_out_at = $2, stage = 'opted_out', notes = $3, updated_at = $2 WHERE id = $1`,
+        [client.id, nowIso, client.notes]
+      );
+      await pgClient.query(
+        `UPDATE follow_ups
+         SET status = 'stopped_optout', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL
+         WHERE (client_id = $1 OR LOWER(client_email) = $3)
+           AND status IN ('due', 'scheduled', 'sending')`,
+        [client.id, stopReason, email]
+      );
+      await pgClient.query(
+        `UPDATE outbound_messages
+         SET status = 'suppressed', error = $2, lease_expires_at = NULL, updated_at = $3::timestamptz
+         WHERE LOWER(recipient_email) = $1
+           AND entity_type IN ('followup', 'consultation_reminder')
+           AND status IN ('pending', 'not_configured')`,
+        [email, stopReason, nowIso]
+      );
+      await pgClient.query('COMMIT');
+      return client;
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+  const client = localStore.clients.find((c) => c.id === clientId);
+  if (!client) return null;
+  client.optedOut = true;
+  client.optedOutAt = nowIso;
+  client.stage = 'opted_out';
+  client.updatedAt = nowIso;
+  if (typeof notes === 'string') client.notes = notes;
+  const email = client.email.toLowerCase();
+  for (const fu of localStore.followUps) {
+    if (
+      (fu.clientId === client.id || fu.clientEmail.toLowerCase() === email) &&
+      (fu.status === 'due' || fu.status === 'scheduled' || fu.status === 'sending')
+    ) {
+      fu.status = 'stopped_optout';
+      fu.stopReason = stopReason;
+      fu.claimToken = undefined;
+      fu.claimExpiresAt = undefined;
+    }
+  }
+  for (const msg of localStore.outboundMessages) {
+    if (
+      msg.recipientEmail.toLowerCase() === email &&
+      (msg.entityType === 'followup' || msg.entityType === 'consultation_reminder') &&
+      (msg.status === 'pending' || msg.status === 'not_configured')
+    ) {
+      msg.status = 'suppressed';
+      msg.error = stopReason;
+      msg.leaseExpiresAt = undefined;
+      msg.updatedAt = nowIso;
+    }
+  }
+  persistLocalStore();
+  return client;
+}
+
+export async function markFollowUpRepliedTransactional(followUpId: string, reason = 'Prospect replied. Automated follow-up stopped.'): Promise<FollowUpRecord | null> {
+  const nowIso = new Date().toISOString();
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const fuLook = await pgClient.query('SELECT * FROM follow_ups WHERE id = $1 LIMIT 1', [followUpId]);
+      if (fuLook.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return null;
+      }
+      const email = String(fuLook.rows[0].client_email).toLowerCase();
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [email]);
+      const upd = await pgClient.query(
+        `UPDATE follow_ups
+         SET status = 'stopped_replied', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL
+         WHERE id = $1
+         RETURNING *`,
+        [followUpId, reason]
+      );
+      await pgClient.query(
+        `UPDATE outbound_messages
+         SET status = 'suppressed', error = $2, lease_expires_at = NULL, updated_at = $3::timestamptz
+         WHERE entity_type = 'followup' AND entity_id = $1 AND status IN ('pending', 'not_configured')`,
+        [followUpId, reason, nowIso]
+      );
+      await pgClient.query('COMMIT');
+      return mapFollowUpRow(upd.rows[0]);
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+  const fu = localStore.followUps.find((f) => f.id === followUpId);
+  if (!fu) return null;
+  fu.status = 'stopped_replied';
+  fu.stopReason = reason;
+  fu.claimToken = undefined;
+  fu.claimExpiresAt = undefined;
+  for (const msg of localStore.outboundMessages) {
+    if (
+      msg.entityType === 'followup' &&
+      msg.entityId === followUpId &&
+      (msg.status === 'pending' || msg.status === 'not_configured')
+    ) {
+      msg.status = 'suppressed';
+      msg.error = reason;
+      msg.leaseExpiresAt = undefined;
+      msg.updatedAt = nowIso;
+    }
+  }
+  persistLocalStore();
+  return fu;
+}
+
+export interface PersistEnquiryTransactionInput {
+  client: ClientRecord;
+  enquiry: EnquiryRecord;
+  workflowRun: WorkflowRunRecord;
+  followUp?: FollowUpRecord;
+  optOutClientId?: string;
+  outboxIntent?: {
+    idempotencyKey: string;
+    recipientEmail: string;
+    subject: string;
+    bodyText: string;
+    senderName: string;
+  };
+}
+
+export async function persistEnquiryWithOptionalOutbox(
+  input: PersistEnquiryTransactionInput
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const stopReason = 'Contact opted out. Automated outreach permanently stopped.';
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [
+        input.client.email.toLowerCase(),
+      ]);
+
+      await pgClient.query(
+        `INSERT INTO clients (
+           id, name, email, company, phone, stage, interest,
+           consent_given, consent_timestamp, opted_out, opted_out_at,
+           source_channel, notes, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         ON CONFLICT (email) DO UPDATE SET
+           name = EXCLUDED.name,
+           company = COALESCE(NULLIF(EXCLUDED.company, ''), clients.company),
+           phone = COALESCE(EXCLUDED.phone, clients.phone),
+           stage = CASE WHEN clients.opted_out THEN 'opted_out' ELSE EXCLUDED.stage END,
+           interest = EXCLUDED.interest,
+           opted_out = clients.opted_out OR EXCLUDED.opted_out,
+           opted_out_at = COALESCE(clients.opted_out_at, EXCLUDED.opted_out_at),
+           notes = EXCLUDED.notes,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          input.client.id,
+          input.client.name,
+          input.client.email.toLowerCase(),
+          input.client.company,
+          input.client.phone ?? null,
+          input.client.stage,
+          input.client.interest,
+          input.client.consentGiven,
+          input.client.consentTimestamp,
+          input.client.optedOut,
+          input.client.optedOutAt ?? null,
+          input.client.sourceChannel,
+          input.client.notes,
+          input.client.createdAt,
+          input.client.updatedAt,
+        ]
+      );
+
+      const e = input.enquiry;
+      await pgClient.query(
+        `INSERT INTO enquiries (
+           id, client_id, client_name, client_email, channel, subject, message,
+           category, urgency, need, preferred_time, missing_fields, reason_badge,
+           status, confidence, ai_recommendation, draft_reply, final_reply, citations,
+           sensitive_action, prompt_injection_flag, suggested_slot, created_at,
+           first_response_at, resolved_at, handled_by, thread_id, workflow_run_id,
+           delivery_provider_id, delivery_error
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)`,
+        [
+          e.id, e.clientId, e.clientName, e.clientEmail.toLowerCase(), e.channel, e.subject, e.message,
+          e.category, e.urgency, e.need, e.preferredTime ?? null, JSON.stringify(e.missingFields),
+          e.reasonBadge, e.status, e.confidence, e.aiRecommendation, e.draftReply, e.finalReply ?? null,
+          JSON.stringify(e.citations), e.sensitiveAction, e.promptInjectionFlag, e.suggestedSlot ?? null,
+          e.createdAt, e.firstResponseAt ?? null, e.resolvedAt ?? null, e.handledBy, e.threadId,
+          e.workflowRunId ?? null, e.deliveryProviderId ?? null, e.deliveryError ?? null,
+        ]
+      );
+
+      const w = input.workflowRun;
+      await pgClient.query(
+        `INSERT INTO workflow_runs (
+           id, thread_id, enquiry_id, label, outcome, autonomy_level,
+           confidence, steps, model_used, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`,
+        [
+          w.id, w.threadId, w.enquiryId ?? null, w.label, w.outcome,
+          w.autonomyLevel, w.confidence, JSON.stringify(w.steps), w.modelUsed, w.createdAt,
+        ]
+      );
+
+      if (input.optOutClientId) {
+        await pgClient.query(
+          `UPDATE follow_ups
+           SET status = 'stopped_optout', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL
+           WHERE (client_id = $1 OR LOWER(client_email) = $3)
+             AND status IN ('due', 'scheduled', 'sending')`,
+          [input.optOutClientId, stopReason, input.client.email.toLowerCase()]
+        );
+        await pgClient.query(
+          `UPDATE outbound_messages
+           SET status = 'suppressed', error = $2, lease_expires_at = NULL, updated_at = $3::timestamptz
+           WHERE LOWER(recipient_email) = $1
+             AND entity_type IN ('followup', 'consultation_reminder')
+             AND status IN ('pending', 'not_configured')`,
+          [input.client.email.toLowerCase(), stopReason, nowIso]
+        );
+      } else if (input.followUp) {
+        const fu = input.followUp;
+        await pgClient.query(
+          `INSERT INTO follow_ups (
+             id, client_id, client_name, client_email, enquiry_id, subject,
+             draft_message, due_date, unanswered_count, max_attempts, status,
+             last_sent_at, stop_reason, delivery_provider_id, delivery_error, created_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          [
+            fu.id, fu.clientId, fu.clientName, fu.clientEmail.toLowerCase(), fu.enquiryId ?? null,
+            fu.subject, fu.draftMessage, fu.dueDate, fu.unansweredCount, fu.maxAttempts, fu.status,
+            fu.lastSentAt ?? null, fu.stopReason ?? null, fu.deliveryProviderId ?? null,
+            fu.deliveryError ?? null, fu.createdAt,
+          ]
+        );
+      }
+
+      if (input.outboxIntent) {
+        const outId = `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        await pgClient.query(
+          `INSERT INTO outbound_messages (
+             id, idempotency_key, entity_type, entity_id, recipient_email,
+             subject, body_text, sender_name, status, attempts, created_at, updated_at
+           ) VALUES ($1,$2,'enquiry',$3,$4,$5,$6,$7,'pending',0,$8,$8)
+           ON CONFLICT (idempotency_key) DO NOTHING`,
+          [
+            outId,
+            input.outboxIntent.idempotencyKey,
+            e.id,
+            input.outboxIntent.recipientEmail.toLowerCase(),
+            input.outboxIntent.subject,
+            input.outboxIntent.bodyText,
+            input.outboxIntent.senderName,
+            nowIso,
+          ]
+        );
+      }
+
+      await pgClient.query('COMMIT');
+      return;
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  // Local fallback atomic in-memory commit
+  const existingIdx = localStore.clients.findIndex(
+    (c) => c.email.toLowerCase() === input.client.email.toLowerCase()
+  );
+  if (existingIdx >= 0) {
+    const prev = localStore.clients[existingIdx];
+    localStore.clients[existingIdx] = {
+      ...input.client,
+      optedOut: prev.optedOut || input.client.optedOut,
+      optedOutAt: prev.optedOutAt || input.client.optedOutAt,
+      stage: prev.optedOut ? 'opted_out' : input.client.stage,
+    };
+  } else {
+    localStore.clients.unshift(input.client);
+  }
+  localStore.enquiries.unshift(input.enquiry);
+  localStore.workflowRuns.unshift(input.workflowRun);
+
+  if (input.optOutClientId) {
+    const email = input.client.email.toLowerCase();
+    for (const fu of localStore.followUps) {
+      if (
+        (fu.clientId === input.optOutClientId || fu.clientEmail.toLowerCase() === email) &&
+        (fu.status === 'due' || fu.status === 'scheduled' || fu.status === 'sending')
+      ) {
+        fu.status = 'stopped_optout';
+        fu.stopReason = stopReason;
+        fu.claimToken = undefined;
+        fu.claimExpiresAt = undefined;
+      }
+    }
+    for (const msg of localStore.outboundMessages) {
+      if (
+        msg.recipientEmail.toLowerCase() === email &&
+        (msg.entityType === 'followup' || msg.entityType === 'consultation_reminder') &&
+        (msg.status === 'pending' || msg.status === 'not_configured')
+      ) {
+        msg.status = 'suppressed';
+        msg.error = stopReason;
+        msg.leaseExpiresAt = undefined;
+        msg.updatedAt = nowIso;
+      }
+    }
+  } else if (input.followUp) {
+    localStore.followUps.unshift(input.followUp);
+  }
+
+  if (input.outboxIntent) {
+    const exists = localStore.outboundMessages.some(
+      (m) => m.idempotencyKey === input.outboxIntent!.idempotencyKey
+    );
+    if (!exists) {
+      localStore.outboundMessages.unshift({
+        id: `out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        idempotencyKey: input.outboxIntent.idempotencyKey,
+        entityType: 'enquiry',
+        entityId: input.enquiry.id,
+        recipientEmail: input.outboxIntent.recipientEmail.toLowerCase(),
+        subject: input.outboxIntent.subject,
+        bodyText: input.outboxIntent.bodyText,
+        senderName: input.outboxIntent.senderName,
+        status: 'pending',
+        attempts: 0,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+  }
+  persistLocalStore();
+}
+
+export type FollowUpClaimResult =
+  | { action: 'claimed'; followUp: FollowUpRecord; attemptNumber: number; claimToken: string }
+  | { action: 'stopped'; followUp: FollowUpRecord; reason: string }
+  | { action: 'skip'; reason: 'not_found' | 'not_due' | 'in_flight' | 'uncertain' | 'already_accepted'; followUp?: FollowUpRecord; outbox?: OutboundMessageRecord };
+
+const FOLLOWUP_CLAIM_MS = 60_000;
+
+export async function claimFollowUpForDispatch(
+  followUpId: string,
+  options: { businessDate: string; allowPromoteScheduled?: boolean; nowMs?: number }
+): Promise<FollowUpClaimResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const claimExpiresIso = new Date(nowMs + FOLLOWUP_CLAIM_MS).toISOString();
+  const claimToken = `fuc-${randomBytes(10).toString('hex')}`;
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const peek = await pgClient.query('SELECT client_email FROM follow_ups WHERE id = $1 LIMIT 1', [
+        followUpId,
+      ]);
+      if (peek.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return { action: 'skip', reason: 'not_found' };
+      }
+      const email = String(peek.rows[0].client_email).toLowerCase();
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [email]);
+
+      const fuRes = await pgClient.query('SELECT * FROM follow_ups WHERE id = $1 FOR UPDATE', [
+        followUpId,
+      ]);
+      const fu = mapFollowUpRow(fuRes.rows[0]);
+
+      if (
+        fu.status === 'scheduled' &&
+        options.allowPromoteScheduled &&
+        fu.dueDate <= options.businessDate
+      ) {
+        fu.status = 'due';
+      }
+
+      if (fu.status === 'sending') {
+        const expMs = fu.claimExpiresAt ? new Date(fu.claimExpiresAt).getTime() : 0;
+        if (expMs > nowMs) {
+          await pgClient.query('COMMIT');
+          return { action: 'skip', reason: 'in_flight', followUp: fu };
+        }
+        // Expired claim: check outbox before ever re-claiming
+        const attemptKey = `fu:${fu.id}:attempt:${fu.unansweredCount + 1}`;
+        const obRes = await pgClient.query('SELECT * FROM outbound_messages WHERE idempotency_key = $1 LIMIT 1', [
+          attemptKey,
+        ]);
+        if (obRes.rows.length > 0) {
+          const ob = mapOutboundRow(obRes.rows[0]);
+          if (ob.status === 'accepted_by_provider') {
+            await pgClient.query('COMMIT');
+            return { action: 'skip', reason: 'already_accepted', followUp: fu, outbox: ob };
+          }
+          if (ob.status === 'uncertain' || (ob.status === 'sending' && ob.leaseExpiresAt && new Date(ob.leaseExpiresAt).getTime() > nowMs)) {
+            await pgClient.query('COMMIT');
+            return { action: 'skip', reason: ob.status === 'uncertain' ? 'uncertain' : 'in_flight', followUp: fu, outbox: ob };
+          }
+          if (ob.status === 'sending') {
+            await pgClient.query(
+              `UPDATE outbound_messages SET status = 'uncertain', error = 'Expired sending lease recovered without blind resend.', lease_expires_at = NULL, updated_at = $2::timestamptz WHERE id = $1`,
+              [ob.id, nowIso]
+            );
+            await pgClient.query(
+              `UPDATE follow_ups SET status = 'due', claim_token = NULL, claim_expires_at = NULL, delivery_error = 'Previous dispatch ended uncertain; verify provider logs before resending.' WHERE id = $1`,
+              [fu.id]
+            );
+            await pgClient.query('COMMIT');
+            return { action: 'skip', reason: 'uncertain', followUp: fu, outbox: ob };
+          }
+        }
+        fu.status = 'due';
+      }
+
+      if (fu.status !== 'due') {
+        await pgClient.query('COMMIT');
+        return { action: 'skip', reason: 'not_due', followUp: fu };
+      }
+
+      const cliRes = await pgClient.query('SELECT * FROM clients WHERE id = $1 OR LOWER(email) = $2 LIMIT 1 FOR UPDATE', [
+        fu.clientId,
+        email,
+      ]);
+      const client = cliRes.rows.length > 0 ? mapClientRow(cliRes.rows[0]) : undefined;
+
+      if (client?.optedOut || client?.stage === 'opted_out') {
+        const reason = 'Contact opted out. Automated outreach permanently stopped.';
+        const upd = await pgClient.query(
+          `UPDATE follow_ups SET status = 'stopped_optout', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL WHERE id = $1 RETURNING *`,
+          [fu.id, reason]
+        );
+        await pgClient.query('COMMIT');
+        return { action: 'stopped', followUp: mapFollowUpRow(upd.rows[0]), reason };
+      }
+
+      const replyRes = await pgClient.query(
+        'SELECT 1 FROM inbound_replies WHERE LOWER(client_email) = $1 AND received_at >= $2::timestamptz LIMIT 1',
+        [email, fu.createdAt]
+      );
+      if (replyRes.rows.length > 0) {
+        const reason = 'Prospect replied. Automated follow-up stopped.';
+        const upd = await pgClient.query(
+          `UPDATE follow_ups SET status = 'stopped_replied', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL WHERE id = $1 RETURNING *`,
+          [fu.id, reason]
+        );
+        await pgClient.query('COMMIT');
+        return { action: 'stopped', followUp: mapFollowUpRow(upd.rows[0]), reason };
+      }
+
+      const conRes = await pgClient.query(
+        `SELECT 1 FROM consultations WHERE (client_id = $1 OR LOWER(client_email) = $2) AND status <> 'cancelled' LIMIT 1`,
+        [fu.clientId, email]
+      );
+      if (conRes.rows.length > 0 || client?.stage === 'consultation_booked' || client?.stage === 'active_client') {
+        const reason = 'Consultation booked. Automated follow-up stopped.';
+        const upd = await pgClient.query(
+          `UPDATE follow_ups SET status = 'stopped_converted', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL WHERE id = $1 RETURNING *`,
+          [fu.id, reason]
+        );
+        await pgClient.query('COMMIT');
+        return { action: 'stopped', followUp: mapFollowUpRow(upd.rows[0]), reason };
+      }
+
+      const limit = Math.min(2, fu.maxAttempts || 2);
+      if (fu.unansweredCount >= limit) {
+        const reason = `Stopped after ${limit} unanswered follow-up messages per BLEN policy.`;
+        const upd = await pgClient.query(
+          `UPDATE follow_ups SET status = 'stopped_max_attempts', stop_reason = $2, claim_token = NULL, claim_expires_at = NULL WHERE id = $1 RETURNING *`,
+          [fu.id, reason]
+        );
+        await pgClient.query('COMMIT');
+        return { action: 'stopped', followUp: mapFollowUpRow(upd.rows[0]), reason };
+      }
+
+      const attemptNumber = fu.unansweredCount + 1;
+      const attemptKey = `fu:${fu.id}:attempt:${attemptNumber}`;
+      const existingOutRes = await pgClient.query(
+        'SELECT * FROM outbound_messages WHERE idempotency_key = $1 LIMIT 1',
+        [attemptKey]
+      );
+      if (existingOutRes.rows.length > 0) {
+        const ob = mapOutboundRow(existingOutRes.rows[0]);
+        if (ob.status === 'accepted_by_provider') {
+          await pgClient.query('COMMIT');
+          return { action: 'skip', reason: 'already_accepted', followUp: fu, outbox: ob };
+        }
+        if (ob.status === 'uncertain') {
+          await pgClient.query('COMMIT');
+          return { action: 'skip', reason: 'uncertain', followUp: fu, outbox: ob };
+        }
+        if (ob.status === 'suppressed') {
+          await pgClient.query('COMMIT');
+          return { action: 'skip', reason: 'not_due', followUp: fu, outbox: ob };
+        }
+      }
+
+      const claimedRes = await pgClient.query(
+        `UPDATE follow_ups
+         SET status = 'sending', claim_token = $2, claim_expires_at = $3::timestamptz
+         WHERE id = $1
+         RETURNING *`,
+        [fu.id, claimToken, claimExpiresIso]
+      );
+      await pgClient.query('COMMIT');
+      return { action: 'claimed', followUp: mapFollowUpRow(claimedRes.rows[0]), attemptNumber, claimToken };
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  // Local fallback synchronized single-threaded claim + recheck
+  const fu = localStore.followUps.find((f) => f.id === followUpId);
+  if (!fu) return { action: 'skip', reason: 'not_found' };
+  const email = fu.clientEmail.toLowerCase();
+
+  if (fu.status === 'scheduled' && options.allowPromoteScheduled && fu.dueDate <= options.businessDate) {
+    fu.status = 'due';
+  }
+  if (fu.status === 'sending') {
+    const expMs = fu.claimExpiresAt ? new Date(fu.claimExpiresAt).getTime() : 0;
+    if (expMs > nowMs) {
+      return { action: 'skip', reason: 'in_flight', followUp: { ...fu } };
+    }
+    const attemptKey = `fu:${fu.id}:attempt:${fu.unansweredCount + 1}`;
+    const ob = localStore.outboundMessages.find((m) => m.idempotencyKey === attemptKey);
+    if (ob) {
+      if (ob.status === 'accepted_by_provider') {
+        return { action: 'skip', reason: 'already_accepted', followUp: { ...fu }, outbox: ob };
+      }
+      if (ob.status === 'uncertain') {
+        return { action: 'skip', reason: 'uncertain', followUp: { ...fu }, outbox: ob };
+      }
+      if (ob.status === 'sending') {
+        ob.status = 'uncertain';
+        ob.error = 'Expired sending lease recovered without blind resend.';
+        ob.leaseExpiresAt = undefined;
+        ob.updatedAt = nowIso;
+        fu.status = 'due';
+        fu.claimToken = undefined;
+        fu.claimExpiresAt = undefined;
+        fu.deliveryError = 'Previous dispatch ended uncertain; verify provider logs before resending.';
+        persistLocalStore();
+        return { action: 'skip', reason: 'uncertain', followUp: { ...fu }, outbox: ob };
+      }
+    }
+    fu.status = 'due';
+  }
+  if (fu.status !== 'due') {
+    return { action: 'skip', reason: 'not_due', followUp: { ...fu } };
+  }
+
+  const client = localStore.clients.find((c) => c.id === fu.clientId || c.email.toLowerCase() === email);
+  if (client?.optedOut || client?.stage === 'opted_out') {
+    fu.status = 'stopped_optout';
+    fu.stopReason = 'Contact opted out. Automated outreach permanently stopped.';
+    fu.claimToken = undefined;
+    fu.claimExpiresAt = undefined;
+    persistLocalStore();
+    return { action: 'stopped', followUp: { ...fu }, reason: fu.stopReason };
+  }
+
+  const replied = localStore.inboundReplies.some(
+    (r) => r.clientEmail.toLowerCase() === email && r.receivedAt >= fu.createdAt
+  );
+  if (replied) {
+    fu.status = 'stopped_replied';
+    fu.stopReason = 'Prospect replied. Automated follow-up stopped.';
+    fu.claimToken = undefined;
+    fu.claimExpiresAt = undefined;
+    persistLocalStore();
+    return { action: 'stopped', followUp: { ...fu }, reason: fu.stopReason };
+  }
+
+  const booked =
+    client?.stage === 'consultation_booked' ||
+    client?.stage === 'active_client' ||
+    localStore.consultations.some(
+      (c) => (c.clientId === fu.clientId || c.clientEmail.toLowerCase() === email) && c.status !== 'cancelled'
+    );
+  if (booked) {
+    fu.status = 'stopped_converted';
+    fu.stopReason = 'Consultation booked. Automated follow-up stopped.';
+    fu.claimToken = undefined;
+    fu.claimExpiresAt = undefined;
+    persistLocalStore();
+    return { action: 'stopped', followUp: { ...fu }, reason: fu.stopReason };
+  }
+
+  const limit = Math.min(2, fu.maxAttempts || 2);
+  if (fu.unansweredCount >= limit) {
+    fu.status = 'stopped_max_attempts';
+    fu.stopReason = `Stopped after ${limit} unanswered follow-up messages per BLEN policy.`;
+    fu.claimToken = undefined;
+    fu.claimExpiresAt = undefined;
+    persistLocalStore();
+    return { action: 'stopped', followUp: { ...fu }, reason: fu.stopReason };
+  }
+
+  const attemptNumber = fu.unansweredCount + 1;
+  const attemptKey = `fu:${fu.id}:attempt:${attemptNumber}`;
+  const ob = localStore.outboundMessages.find((m) => m.idempotencyKey === attemptKey);
+  if (ob) {
+    if (ob.status === 'accepted_by_provider') {
+      return { action: 'skip', reason: 'already_accepted', followUp: { ...fu }, outbox: ob };
+    }
+    if (ob.status === 'uncertain') {
+      return { action: 'skip', reason: 'uncertain', followUp: { ...fu }, outbox: ob };
+    }
+    if (ob.status === 'suppressed') {
+      return { action: 'skip', reason: 'not_due', followUp: { ...fu }, outbox: ob };
+    }
+  }
+
+  fu.status = 'sending';
+  fu.claimToken = claimToken;
+  fu.claimExpiresAt = claimExpiresIso;
+  persistLocalStore();
+  return { action: 'claimed', followUp: { ...fu }, attemptNumber, claimToken };
+}
+
+export async function finalizeFollowUpDispatch(
+  followUpId: string,
+  claimToken: string,
+  update: {
+    status: FollowUpRecord['status'];
+    dueDate: string;
+    unansweredCount: number;
+    lastSentAt?: string;
+    stopReason?: string;
+    deliveryProviderId?: string;
+    deliveryError?: string;
+  }
+): Promise<{ applied: boolean; followUp: FollowUpRecord | null }> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const peek = await pgClient.query('SELECT client_email FROM follow_ups WHERE id = $1 LIMIT 1', [
+        followUpId,
+      ]);
+      if (peek.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return { applied: false, followUp: null };
+      }
+      const email = String(peek.rows[0].client_email).toLowerCase();
+      await pgClient.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [email]);
+
+      // Conditional update ensures a concurrent reply/opt-out/booking suppression is NEVER overwritten
+      const upd = await pgClient.query(
+        `UPDATE follow_ups
+         SET due_date = $3,
+             unanswered_count = $4,
+             status = $5,
+             last_sent_at = $6,
+             stop_reason = $7,
+             delivery_provider_id = $8,
+             delivery_error = $9,
+             claim_token = NULL,
+             claim_expires_at = NULL
+         WHERE id = $1 AND status = 'sending' AND claim_token = $2
+         RETURNING *`,
+        [
+          followUpId,
+          claimToken,
+          update.dueDate,
+          update.unansweredCount,
+          update.status,
+          update.lastSentAt ?? null,
+          update.stopReason ?? null,
+          update.deliveryProviderId ?? null,
+          update.deliveryError ?? null,
+        ]
+      );
+      if (upd.rows.length === 0) {
+        const cur = await pgClient.query('SELECT * FROM follow_ups WHERE id = $1 LIMIT 1', [followUpId]);
+        await pgClient.query('COMMIT');
+        return {
+          applied: false,
+          followUp: cur.rows.length > 0 ? mapFollowUpRow(cur.rows[0]) : null,
+        };
+      }
+      await pgClient.query('COMMIT');
+      return { applied: true, followUp: mapFollowUpRow(upd.rows[0]) };
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  const fu = localStore.followUps.find((f) => f.id === followUpId);
+  if (!fu) return { applied: false, followUp: null };
+  if (fu.status !== 'sending' || fu.claimToken !== claimToken) {
+    return { applied: false, followUp: { ...fu } };
+  }
+  fu.dueDate = update.dueDate;
+  fu.unansweredCount = update.unansweredCount;
+  fu.status = update.status;
+  fu.lastSentAt = update.lastSentAt;
+  fu.stopReason = update.stopReason;
+  fu.deliveryProviderId = update.deliveryProviderId;
+  fu.deliveryError = update.deliveryError;
+  fu.claimToken = undefined;
+  fu.claimExpiresAt = undefined;
+  persistLocalStore();
+  return { applied: true, followUp: { ...fu } };
+}
+
+export async function isClientSuppressedForOutreach(
+  recipientEmail: string,
+  entityType: 'enquiry' | 'followup' | 'consultation_reminder',
+  entityId: string
+): Promise<{ suppressed: boolean; reason?: string }> {
+  const email = recipientEmail.trim().toLowerCase();
+  if (databaseMode === 'neon_postgres' && pool) {
+    if (entityType === 'enquiry') return { suppressed: false };
+    const cliRes = await pool.query('SELECT opted_out, stage FROM clients WHERE LOWER(email) = $1 LIMIT 1', [
+      email,
+    ]);
+    if (cliRes.rows[0]?.opted_out || cliRes.rows[0]?.stage === 'opted_out') {
+      return { suppressed: true, reason: 'Client opted out.' };
+    }
+    if (entityType === 'consultation_reminder') {
+      const conRes = await pool.query('SELECT status, reminder_sent FROM consultations WHERE id = $1 LIMIT 1', [
+        entityId,
+      ]);
+      if (
+        conRes.rows.length === 0 ||
+        conRes.rows[0].reminder_sent ||
+        conRes.rows[0].status === 'cancelled' ||
+        conRes.rows[0].status === 'completed'
+      ) {
+        return { suppressed: true, reason: 'Consultation already reminded, cancelled, or completed.' };
+      }
+      return { suppressed: false };
+    }
+    const fuRes = await pool.query('SELECT status, created_at FROM follow_ups WHERE id = $1 LIMIT 1', [entityId]);
+    if (fuRes.rows.length === 0 || !['due', 'scheduled'].includes(String(fuRes.rows[0].status))) {
+      return { suppressed: true, reason: 'Follow-up is no longer active.' };
+    }
+    const repRes = await pool.query(
+      'SELECT 1 FROM inbound_replies WHERE LOWER(client_email) = $1 AND received_at >= $2::timestamptz LIMIT 1',
+      [email, fuRes.rows[0].created_at]
+    );
+    if (repRes.rows.length > 0) return { suppressed: true, reason: 'Client replied.' };
+    return { suppressed: false };
+  }
+
+  if (entityType === 'enquiry') return { suppressed: false };
+  const client = localStore.clients.find((c) => c.email.toLowerCase() === email);
+  if (client?.optedOut || client?.stage === 'opted_out') {
+    return { suppressed: true, reason: 'Client opted out.' };
+  }
+  if (entityType === 'consultation_reminder') {
+    const con = localStore.consultations.find((c) => c.id === entityId);
+    if (!con || con.reminderSent || con.status === 'cancelled' || con.status === 'completed') {
+      return { suppressed: true, reason: 'Consultation already reminded, cancelled, or completed.' };
+    }
+    return { suppressed: false };
+  }
+  const fu = localStore.followUps.find((f) => f.id === entityId);
+  if (!fu || (fu.status !== 'due' && fu.status !== 'scheduled')) {
+    return { suppressed: true, reason: 'Follow-up is no longer active.' };
+  }
+  const replied = localStore.inboundReplies.some(
+    (r) => r.clientEmail.toLowerCase() === email && r.receivedAt >= fu.createdAt
+  );
+  if (replied) return { suppressed: true, reason: 'Client replied.' };
+  return { suppressed: false };
 }
 
 export async function upsertKnowledgeDoc(doc: KnowledgeDoc): Promise<void> {
@@ -1411,6 +2471,21 @@ export async function upsertKnowledgeDoc(doc: KnowledgeDoc): Promise<void> {
   if (idx >= 0) localStore.knowledgeDocs[idx] = doc;
   else localStore.knowledgeDocs.unshift(doc);
   persistLocalStore();
+}
+
+export async function deleteKnowledgeDoc(id: string): Promise<KnowledgeDoc | null> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    const res = await pool.query(
+      'DELETE FROM knowledge_docs WHERE id = $1 RETURNING *',
+      [id]
+    );
+    return res.rows.length > 0 ? mapKnowledgeDocRow(res.rows[0]) : null;
+  }
+  const idx = localStore.knowledgeDocs.findIndex((d) => d.id === id);
+  if (idx < 0) return null;
+  const [removed] = localStore.knowledgeDocs.splice(idx, 1);
+  persistLocalStore();
+  return removed;
 }
 
 export async function vectorSearchApprovedDocs(
@@ -1681,7 +2756,7 @@ export async function enforceDataRetention(
 
     const fuRes = await pool.query(
       `DELETE FROM follow_ups
-       WHERE created_at < $1::timestamptz AND status NOT IN ('scheduled', 'due')`,
+       WHERE created_at < $1::timestamptz AND status NOT IN ('scheduled', 'due', 'sending')`,
       [cutoffIso]
     );
     followUpsDeleted = fuRes.rowCount ?? 0;
@@ -1736,7 +2811,11 @@ export async function enforceDataRetention(
 
     const prevFollowUps = localStore.followUps.length;
     localStore.followUps = localStore.followUps.filter(
-      (fu) => fu.createdAt >= cutoffIso || fu.status === 'scheduled' || fu.status === 'due'
+      (fu) =>
+        fu.createdAt >= cutoffIso ||
+        fu.status === 'scheduled' ||
+        fu.status === 'due' ||
+        fu.status === 'sending'
     );
     followUpsDeleted = prevFollowUps - localStore.followUps.length;
 
@@ -1863,6 +2942,8 @@ export async function recordInboundReply(input: {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('client_outreach:' || $1))", [email]);
+
       const existingMsg = await client.query('SELECT * FROM inbound_replies WHERE message_id = $1', [
         input.messageId,
       ]);
@@ -1885,7 +2966,7 @@ export async function recordInboundReply(input: {
         };
       }
 
-      const cliRes = await client.query('SELECT id FROM clients WHERE LOWER(email) = $1 LIMIT 1', [
+      const cliRes = await client.query('SELECT id FROM clients WHERE LOWER(email) = $1 LIMIT 1 FOR UPDATE', [
         email,
       ]);
       const clientId = cliRes.rows.length > 0 ? String(cliRes.rows[0].id) : undefined;
@@ -1899,11 +2980,25 @@ export async function recordInboundReply(input: {
       const fuRes = await client.query(
         `UPDATE follow_ups
          SET status = 'stopped_replied',
-             stop_reason = 'Prospect reply detected via inbound webhook.'
-         WHERE LOWER(client_email) = $1 AND status IN ('due', 'scheduled')`,
+             stop_reason = 'Prospect reply detected via inbound webhook.',
+             claim_token = NULL,
+             claim_expires_at = NULL
+         WHERE LOWER(client_email) = $1 AND status IN ('due', 'scheduled', 'sending')`,
         [email]
       );
       const stoppedFollowUps = fuRes.rowCount ?? 0;
+
+      await client.query(
+        `UPDATE outbound_messages
+         SET status = 'suppressed',
+             error = 'Suppressed automatically because prospect replied via inbound webhook.',
+             lease_expires_at = NULL,
+             updated_at = $2::timestamptz
+         WHERE LOWER(recipient_email) = $1
+           AND entity_type = 'followup'
+           AND status IN ('pending', 'not_configured')`,
+        [email, nowIso]
+      );
 
       await client.query('COMMIT');
       return {
@@ -1948,10 +3043,27 @@ export async function recordInboundReply(input: {
 
   let stoppedFollowUps = 0;
   for (const fu of localStore.followUps) {
-    if (fu.clientEmail.toLowerCase() === email && (fu.status === 'due' || fu.status === 'scheduled')) {
+    if (
+      fu.clientEmail.toLowerCase() === email &&
+      (fu.status === 'due' || fu.status === 'scheduled' || fu.status === 'sending')
+    ) {
       fu.status = 'stopped_replied';
       fu.stopReason = 'Prospect reply detected via inbound webhook.';
+      fu.claimToken = undefined;
+      fu.claimExpiresAt = undefined;
       stoppedFollowUps += 1;
+    }
+  }
+  for (const msg of localStore.outboundMessages) {
+    if (
+      msg.recipientEmail.toLowerCase() === email &&
+      msg.entityType === 'followup' &&
+      (msg.status === 'pending' || msg.status === 'not_configured')
+    ) {
+      msg.status = 'suppressed';
+      msg.error = 'Suppressed automatically because prospect replied via inbound webhook.';
+      msg.leaseExpiresAt = undefined;
+      msg.updatedAt = nowIso;
     }
   }
   persistLocalStore();
@@ -2006,17 +3118,215 @@ function mapOutboundRow(row: Record<string, unknown>): OutboundMessageRecord {
     attempts: Number(row.attempts ?? 0),
     leaseExpiresAt: row.lease_expires_at ? toIso(row.lease_expires_at) : undefined,
     claimedBy: row.claimed_by ? String(row.claimed_by) : undefined,
+    reconciledBy: row.reconciled_by ? String(row.reconciled_by) : undefined,
+    reconciledAt: row.reconciled_at ? toIso(row.reconciled_at) : undefined,
+    reconciliationNote: row.reconciliation_note ? String(row.reconciliation_note) : undefined,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
     acceptedAt: row.accepted_at ? toIso(row.accepted_at) : undefined,
   };
 }
 
+export async function listOutboundMessages(limit = 50): Promise<OutboundMessageRecord[]> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    const res = await pool.query(
+      'SELECT * FROM outbound_messages ORDER BY updated_at DESC LIMIT $1',
+      [limit]
+    );
+    return res.rows.map(mapOutboundRow);
+  }
+  return [...localStore.outboundMessages]
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+    .slice(0, limit);
+}
+
+export async function listOutboundMessagesForEntity(
+  entityType: OutboundMessageRecord['entityType'],
+  entityId: string
+): Promise<OutboundMessageRecord[]> {
+  if (databaseMode === 'neon_postgres' && pool) {
+    const res = await pool.query(
+      'SELECT * FROM outbound_messages WHERE entity_type = $1 AND entity_id = $2 ORDER BY created_at DESC',
+      [entityType, entityId]
+    );
+    return res.rows.map(mapOutboundRow);
+  }
+  return localStore.outboundMessages
+    .filter((m) => m.entityType === entityType && m.entityId === entityId)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+}
+
+export async function recoverExpiredOutboxLeases(): Promise<{
+  expiredMarkedUncertain: OutboundMessageRecord[];
+  pendingToDispatch: OutboundMessageRecord[];
+}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      // NEVER blindly resend expired 'sending' leases — they may have reached the provider before crash
+      const expiredRes = await pgClient.query(
+        `UPDATE outbound_messages
+         SET status = 'uncertain',
+             error = COALESCE(error, 'Worker lease expired during dispatch; verify provider logs before resending.'),
+             lease_expires_at = NULL,
+             updated_at = $1::timestamptz
+         WHERE status = 'sending' AND lease_expires_at IS NOT NULL AND lease_expires_at < $1::timestamptz
+         RETURNING *`,
+        [nowIso]
+      );
+      const pendingRes = await pgClient.query(
+        `SELECT * FROM outbound_messages
+         WHERE status = 'pending' AND attempts = 0
+         ORDER BY created_at ASC
+         LIMIT 25`
+      );
+      await pgClient.query('COMMIT');
+      return {
+        expiredMarkedUncertain: expiredRes.rows.map(mapOutboundRow),
+        pendingToDispatch: pendingRes.rows.map(mapOutboundRow),
+      };
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  const expiredMarkedUncertain: OutboundMessageRecord[] = [];
+  for (const msg of localStore.outboundMessages) {
+    if (
+      msg.status === 'sending' &&
+      msg.leaseExpiresAt &&
+      new Date(msg.leaseExpiresAt).getTime() < nowMs
+    ) {
+      msg.status = 'uncertain';
+      msg.error =
+        msg.error || 'Worker lease expired during dispatch; verify provider logs before resending.';
+      msg.leaseExpiresAt = undefined;
+      msg.updatedAt = nowIso;
+      expiredMarkedUncertain.push({ ...msg });
+    }
+  }
+  if (expiredMarkedUncertain.length > 0) {
+    persistLocalStore();
+  }
+  const pendingToDispatch = localStore.outboundMessages
+    .filter((m) => m.status === 'pending' && m.attempts === 0)
+    .sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))
+    .slice(0, 25)
+    .map((m) => ({ ...m }));
+  return { expiredMarkedUncertain, pendingToDispatch };
+}
+
+export async function reconcileOutboundMessage(params: {
+  id: string;
+  resolution: 'confirm_sent' | 'confirm_not_sent_retry' | 'suppress';
+  actorName: string;
+  note: string;
+  providerId?: string;
+}): Promise<OutboundMessageRecord | null> {
+  const nowIso = new Date().toISOString();
+  const nextStatus: OutboundMessageRecord['status'] =
+    params.resolution === 'confirm_sent'
+      ? 'accepted_by_provider'
+      : params.resolution === 'confirm_not_sent_retry'
+        ? 'failed'
+        : 'suppressed';
+
+  if (databaseMode === 'neon_postgres' && pool) {
+    const pgClient = await pool.connect();
+    try {
+      await pgClient.query('BEGIN');
+      const curRes = await pgClient.query('SELECT * FROM outbound_messages WHERE id = $1 LIMIT 1 FOR UPDATE', [
+        params.id,
+      ]);
+      if (curRes.rows.length === 0) {
+        await pgClient.query('ROLLBACK');
+        return null;
+      }
+      const cur = mapOutboundRow(curRes.rows[0]);
+      if (cur.status !== 'uncertain' && cur.status !== 'failed' && cur.status !== 'pending') {
+        await pgClient.query('ROLLBACK');
+        return null;
+      }
+      const updRes = await pgClient.query(
+        `UPDATE outbound_messages
+         SET status = $2,
+             provider_id = CASE WHEN $2 = 'accepted_by_provider' THEN COALESCE($3, provider_id, 'manual-verified-' || id) ELSE provider_id END,
+             accepted_at = CASE WHEN $2 = 'accepted_by_provider' THEN COALESCE(accepted_at, $4::timestamptz) ELSE accepted_at END,
+             error = CASE WHEN $2 = 'accepted_by_provider' THEN NULL ELSE $5 END,
+             lease_expires_at = NULL,
+             reconciled_by = $6,
+             reconciled_at = $4::timestamptz,
+             reconciliation_note = $5,
+             updated_at = $4::timestamptz
+         WHERE id = $1
+         RETURNING *`,
+        [params.id, nextStatus, params.providerId ?? null, nowIso, params.note, params.actorName]
+      );
+      await pgClient.query('COMMIT');
+      return mapOutboundRow(updRes.rows[0]);
+    } catch (err) {
+      await pgClient.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      pgClient.release();
+    }
+  }
+
+  const msg = localStore.outboundMessages.find((m) => m.id === params.id);
+  if (!msg) return null;
+  if (msg.status !== 'uncertain' && msg.status !== 'failed' && msg.status !== 'pending') {
+    return null;
+  }
+  msg.status = nextStatus;
+  msg.leaseExpiresAt = undefined;
+  msg.reconciledBy = params.actorName;
+  msg.reconciledAt = nowIso;
+  msg.reconciliationNote = params.note;
+  msg.updatedAt = nowIso;
+  if (nextStatus === 'accepted_by_provider') {
+    msg.providerId = params.providerId || msg.providerId || `manual-verified-${msg.id}`;
+    msg.acceptedAt = msg.acceptedAt || nowIso;
+    msg.error = undefined;
+  } else {
+    msg.error = params.note;
+  }
+  persistLocalStore();
+  return { ...msg };
+}
+
+export async function markOutboundSuppressed(idempotencyKey: string, reason: string): Promise<void> {
+  const nowIso = new Date().toISOString();
+  if (databaseMode === 'neon_postgres' && pool) {
+    await pool.query(
+      `UPDATE outbound_messages
+       SET status = 'suppressed', error = $2, lease_expires_at = NULL, updated_at = $3::timestamptz
+       WHERE idempotency_key = $1 AND status IN ('pending', 'not_configured')`,
+      [idempotencyKey, reason, nowIso]
+    );
+    return;
+  }
+  const msg = localStore.outboundMessages.find((m) => m.idempotencyKey === idempotencyKey);
+  if (msg && (msg.status === 'pending' || msg.status === 'not_configured')) {
+    msg.status = 'suppressed';
+    msg.error = reason;
+    msg.leaseExpiresAt = undefined;
+    msg.updatedAt = nowIso;
+    persistLocalStore();
+  }
+}
+
 export type OutboundClaimResult =
   | { outcome: 'claimed'; record: OutboundMessageRecord }
-  | { outcome: 'already_accepted'; record: OutboundMessageRecord }
-  | { outcome: 'in_flight'; record: OutboundMessageRecord }
-  | { outcome: 'uncertain'; record: OutboundMessageRecord };
+  | { outcome: 'already_accepted'; record: OutboundMessageRecord; blockedByOtherKey?: boolean }
+  | { outcome: 'in_flight'; record: OutboundMessageRecord; blockedByOtherKey?: boolean }
+  | { outcome: 'uncertain'; record: OutboundMessageRecord; blockedByOtherKey?: boolean }
+  | { outcome: 'suppressed'; record: OutboundMessageRecord };
 
 const OUTBOX_LEASE_MS = 30_000;
 
@@ -2029,16 +3339,131 @@ export async function claimOutboundDispatch(input: {
   bodyText: string;
   senderName: string;
   claimedBy?: string;
+  blockIfOtherEntityActive?: boolean;
 }): Promise<OutboundClaimResult> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const leaseUntilIso = new Date(nowMs + OUTBOX_LEASE_MS).toISOString();
   const workerTag = input.claimedBy || `pid-${process.pid}`;
+  const enforceEntityGuard =
+    input.blockIfOtherEntityActive ?? input.entityType === 'enquiry';
 
   if (databaseMode === 'neon_postgres' && pool) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('outbound_entity:' || $1 || ':' || $2))",
+        [input.entityType, input.entityId]
+      );
+
+      if (enforceEntityGuard) {
+        const siblingsRes = await client.query(
+          `SELECT * FROM outbound_messages
+           WHERE entity_type = $1 AND entity_id = $2
+           ORDER BY updated_at DESC
+           FOR UPDATE`,
+          [input.entityType, input.entityId]
+        );
+        const rows = siblingsRes.rows.map(mapOutboundRow);
+
+        // First convert any expired sending leases to 'uncertain' without blind-reclaiming
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i];
+          if (row.status === 'sending') {
+            const expMs = row.leaseExpiresAt ? new Date(row.leaseExpiresAt).getTime() : 0;
+            if (expMs <= nowMs) {
+              const expiredRes = await client.query(
+                `UPDATE outbound_messages
+                 SET status = 'uncertain',
+                     error = 'Expired sending lease detected during claim; verify provider logs before resending.',
+                     lease_expires_at = NULL,
+                     updated_at = $2::timestamptz
+                 WHERE id = $1
+                 RETURNING *`,
+                [row.id, nowIso]
+              );
+              rows[i] = mapOutboundRow(expiredRes.rows[0]);
+            }
+          }
+        }
+
+        const accepted = rows.find((r) => r.status === 'accepted_by_provider');
+        if (accepted) {
+          await client.query('COMMIT');
+          return {
+            outcome: 'already_accepted',
+            record: accepted,
+            blockedByOtherKey: accepted.idempotencyKey !== input.idempotencyKey,
+          };
+        }
+
+        const uncertain = rows.find((r) => r.status === 'uncertain');
+        if (uncertain) {
+          await client.query('COMMIT');
+          return {
+            outcome: 'uncertain',
+            record: uncertain,
+            blockedByOtherKey: uncertain.idempotencyKey !== input.idempotencyKey,
+          };
+        }
+
+        const inFlight = rows.find((r) => r.status === 'sending');
+        if (inFlight) {
+          await client.query('COMMIT');
+          return {
+            outcome: 'in_flight',
+            record: inFlight,
+            blockedByOtherKey: inFlight.idempotencyKey !== input.idempotencyKey,
+          };
+        }
+
+        const targetRow = rows.find((r) => r.idempotencyKey === input.idempotencyKey);
+        if (targetRow && targetRow.status === 'suppressed') {
+          await client.query('COMMIT');
+          return { outcome: 'suppressed', record: targetRow };
+        }
+      } else {
+        const existingRes = await client.query(
+          'SELECT * FROM outbound_messages WHERE idempotency_key = $1 FOR UPDATE',
+          [input.idempotencyKey]
+        );
+        if (existingRes.rows.length > 0) {
+          const current = mapOutboundRow(existingRes.rows[0]);
+          if (current.status === 'accepted_by_provider') {
+            await client.query('COMMIT');
+            return { outcome: 'already_accepted', record: current };
+          }
+          if (current.status === 'suppressed') {
+            await client.query('COMMIT');
+            return { outcome: 'suppressed', record: current };
+          }
+          if (current.status === 'uncertain') {
+            await client.query('COMMIT');
+            return { outcome: 'uncertain', record: current };
+          }
+          if (current.status === 'sending') {
+            const expMs = current.leaseExpiresAt ? new Date(current.leaseExpiresAt).getTime() : 0;
+            if (expMs > nowMs) {
+              await client.query('COMMIT');
+              return { outcome: 'in_flight', record: current };
+            }
+            const expiredRes = await client.query(
+              `UPDATE outbound_messages
+               SET status = 'uncertain',
+                   error = 'Expired sending lease detected during claim; verify provider logs before resending.',
+                   lease_expires_at = NULL,
+                   updated_at = $2::timestamptz
+               WHERE id = $1
+               RETURNING *`,
+              [current.id, nowIso]
+            );
+            await client.query('COMMIT');
+            return { outcome: 'uncertain', record: mapOutboundRow(expiredRes.rows[0]) };
+          }
+        }
+      }
+
       const newId = `out-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
       await client.query(
         `INSERT INTO outbound_messages (
@@ -2058,31 +3483,6 @@ export async function claimOutboundDispatch(input: {
           nowIso,
         ]
       );
-
-      const lockedRes = await client.query(
-        'SELECT * FROM outbound_messages WHERE idempotency_key = $1 FOR UPDATE',
-        [input.idempotencyKey]
-      );
-      const current = mapOutboundRow(lockedRes.rows[0]);
-
-      if (current.status === 'accepted_by_provider') {
-        await client.query('COMMIT');
-        return { outcome: 'already_accepted', record: current };
-      }
-
-      if (current.status === 'uncertain') {
-        await client.query('COMMIT');
-        return { outcome: 'uncertain', record: current };
-      }
-
-      if (
-        current.status === 'sending' &&
-        current.leaseExpiresAt &&
-        new Date(current.leaseExpiresAt).getTime() > nowMs
-      ) {
-        await client.query('COMMIT');
-        return { outcome: 'in_flight', record: current };
-      }
 
       const claimedRes = await client.query(
         `UPDATE outbound_messages
@@ -2117,20 +3517,76 @@ export async function claimOutboundDispatch(input: {
     }
   }
 
+  // Local fallback parity (single-process synchronous check-and-claim)
+  if (enforceEntityGuard) {
+    const entityRows = localStore.outboundMessages.filter(
+      (m) => m.entityType === input.entityType && m.entityId === input.entityId
+    );
+    let mutated = false;
+    for (const row of entityRows) {
+      if (row.status === 'sending') {
+        const expMs = row.leaseExpiresAt ? new Date(row.leaseExpiresAt).getTime() : 0;
+        if (expMs <= nowMs) {
+          row.status = 'uncertain';
+          row.error =
+            'Expired sending lease detected during claim; verify provider logs before resending.';
+          row.leaseExpiresAt = undefined;
+          row.updatedAt = nowIso;
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) persistLocalStore();
+
+    const accepted = entityRows.find((r) => r.status === 'accepted_by_provider');
+    if (accepted) {
+      return {
+        outcome: 'already_accepted',
+        record: accepted,
+        blockedByOtherKey: accepted.idempotencyKey !== input.idempotencyKey,
+      };
+    }
+    const uncertain = entityRows.find((r) => r.status === 'uncertain');
+    if (uncertain) {
+      return {
+        outcome: 'uncertain',
+        record: uncertain,
+        blockedByOtherKey: uncertain.idempotencyKey !== input.idempotencyKey,
+      };
+    }
+    const inFlight = entityRows.find((r) => r.status === 'sending');
+    if (inFlight) {
+      return {
+        outcome: 'in_flight',
+        record: inFlight,
+        blockedByOtherKey: inFlight.idempotencyKey !== input.idempotencyKey,
+      };
+    }
+  }
+
   let existing = localStore.outboundMessages.find((m) => m.idempotencyKey === input.idempotencyKey);
   if (existing) {
     if (existing.status === 'accepted_by_provider') {
       return { outcome: 'already_accepted', record: existing };
     }
+    if (existing.status === 'suppressed') {
+      return { outcome: 'suppressed', record: existing };
+    }
     if (existing.status === 'uncertain') {
       return { outcome: 'uncertain', record: existing };
     }
-    if (
-      existing.status === 'sending' &&
-      existing.leaseExpiresAt &&
-      new Date(existing.leaseExpiresAt).getTime() > nowMs
-    ) {
-      return { outcome: 'in_flight', record: existing };
+    if (existing.status === 'sending') {
+      const expMs = existing.leaseExpiresAt ? new Date(existing.leaseExpiresAt).getTime() : 0;
+      if (expMs > nowMs) {
+        return { outcome: 'in_flight', record: existing };
+      }
+      existing.status = 'uncertain';
+      existing.error =
+        'Expired sending lease detected during claim; verify provider logs before resending.';
+      existing.leaseExpiresAt = undefined;
+      existing.updatedAt = nowIso;
+      persistLocalStore();
+      return { outcome: 'uncertain', record: existing };
     }
     existing.status = 'sending';
     existing.leaseExpiresAt = leaseUntilIso;
@@ -2186,6 +3642,16 @@ export async function finalizeOutboundResult(
          WHERE idempotency_key = $1`,
         [idempotencyKey, outcome.providerId, outcome.acceptedAt, nowIso]
       );
+    } else if (outcome.status === 'uncertain') {
+      await pool.query(
+        `UPDATE outbound_messages
+         SET status = 'uncertain',
+             error = $2,
+             lease_expires_at = NULL,
+             updated_at = $3
+         WHERE idempotency_key = $1`,
+        [idempotencyKey, outcome.error, nowIso]
+      );
     } else {
       await pool.query(
         `UPDATE outbound_messages
@@ -2193,7 +3659,7 @@ export async function finalizeOutboundResult(
              error = $3,
              lease_expires_at = NULL,
              updated_at = $4
-         WHERE idempotency_key = $1`,
+         WHERE idempotency_key = $1 AND status <> 'suppressed'`,
         [idempotencyKey, outcome.status, outcome.error, nowIso]
       );
     }
@@ -2202,14 +3668,18 @@ export async function finalizeOutboundResult(
 
   const record = localStore.outboundMessages.find((m) => m.idempotencyKey === idempotencyKey);
   if (!record) return;
-  record.status = outcome.status;
   record.leaseExpiresAt = undefined;
   record.updatedAt = nowIso;
   if (outcome.status === 'accepted_by_provider') {
+    record.status = 'accepted_by_provider';
     record.providerId = outcome.providerId;
     record.acceptedAt = outcome.acceptedAt;
     record.error = undefined;
-  } else {
+  } else if (outcome.status === 'uncertain') {
+    record.status = 'uncertain';
+    record.error = outcome.error;
+  } else if (record.status !== 'suppressed') {
+    record.status = outcome.status;
     record.error = outcome.error;
   }
   persistLocalStore();

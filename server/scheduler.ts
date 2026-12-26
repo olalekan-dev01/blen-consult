@@ -1,14 +1,23 @@
 import {
   addAuditEvent,
+  claimFollowUpForDispatch,
   enforceDataRetention,
-  hasClientReplied,
+  finalizeFollowUpDispatch,
+  isClientSuppressedForOutreach,
   loadWorkspaceData,
   markConsultationReminderSent,
+  markOutboundSuppressed,
+  recoverExpiredOutboxLeases,
   tryRunWithSchedulerLock,
-  updateFollowUp,
+  updateEnquiry,
+  updateWorkflowRunOutcome,
 } from './db';
 import { dispatchEmailWithOutbox } from './email';
-import { evaluateFollowUpRule } from '../src/lib/domain';
+import {
+  getBusinessDateInWAT,
+  isConsultationWithinReminderWindow,
+} from '../src/lib/domain';
+import type { EnquiryRecord, OutboundMessageRecord } from '../src/types';
 
 export interface SchedulerTickResult {
   promoted: number;
@@ -19,6 +28,9 @@ export interface SchedulerTickResult {
   queued: number;
   failed: number;
   stopped: number;
+  uncertain?: number;
+  recoveredSent?: number;
+  recoveredUncertain?: number;
   skippedOverlap?: boolean;
 }
 
@@ -49,7 +61,7 @@ export function resolveFollowUpRetryDays(): number {
 export function addDaysToIsoDate(isoDate: string, days: number): string {
   const d = new Date(`${isoDate}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) {
-    return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+    return getBusinessDateInWAT(new Date(Date.now() + days * 86_400_000));
   }
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
@@ -68,15 +80,81 @@ export function getSchedulerStatus(): SchedulerStatus {
   };
 }
 
+async function syncEnquiryAfterOutboxOutcome(
+  enquiry: EnquiryRecord | undefined,
+  msg: OutboundMessageRecord,
+  outcome: 'uncertain' | 'sent' | 'failed',
+  detail: { providerId?: string; sentAt?: string; error?: string },
+  actorLabel: string
+): Promise<void> {
+  if (!enquiry) return;
+  if (outcome === 'uncertain') {
+    if (enquiry.status !== 'approved_sent' && enquiry.status !== 'auto_handled') {
+      enquiry.status = 'delivery_uncertain';
+      enquiry.deliveryError =
+        detail.error || 'Delivery ended in an uncertain state; verify provider logs before resending.';
+      await updateEnquiry(enquiry);
+      if (enquiry.workflowRunId) {
+        await updateWorkflowRunOutcome(enquiry.workflowRunId, 'delivery_uncertain', {
+          node: 'outboundDispatch',
+          type: 'deterministic',
+          durationMs: 0,
+          summary: `Outbound delivery uncertain (${msg.idempotencyKey}); awaiting operator reconciliation.`,
+          outcome: 'flagged',
+        });
+      }
+      await addAuditEvent({
+        actor: actorLabel,
+        action: 'outbox_marked_uncertain',
+        entityType: 'enquiry',
+        entityId: enquiry.id,
+        summary: `Outbox message ${msg.id} marked uncertain (${enquiry.deliveryError}). Blind resend blocked until reconciled.`,
+      });
+    }
+    return;
+  }
+
+  if (outcome === 'sent') {
+    const nowIso = new Date().toISOString();
+    enquiry.status = enquiry.handledBy === 'ai_auto' ? 'auto_handled' : 'approved_sent';
+    enquiry.firstResponseAt = enquiry.firstResponseAt || detail.sentAt || nowIso;
+    enquiry.resolvedAt = enquiry.resolvedAt || detail.sentAt || nowIso;
+    enquiry.deliveryProviderId = detail.providerId;
+    enquiry.deliveryError = undefined;
+    await updateEnquiry(enquiry);
+    if (enquiry.workflowRunId) {
+      await updateWorkflowRunOutcome(
+        enquiry.workflowRunId,
+        enquiry.handledBy === 'ai_auto' ? 'auto_handled' : 'approved_queued',
+        {
+          node: 'outboundDispatch',
+          type: 'deterministic',
+          durationMs: 0,
+          summary: `Recovered pending outbound message accepted by provider (${detail.providerId}).`,
+          outcome: 'ok',
+        }
+      );
+    }
+    return;
+  }
+
+  enquiry.deliveryError = detail.error || 'Pending outbound recovery failed.';
+  if (enquiry.status === 'auto_handled' || enquiry.status === 'approved_queued') {
+    enquiry.status = 'delivery_failed';
+  }
+  await updateEnquiry(enquiry);
+}
+
 /**
- * Shared deterministic follow-up & consultation reminder tick executed by both the
- * background interval worker and manual POST /api/followups/tick requests. Guarded
- * by both an in-process lock and a PostgreSQL advisory lock so multi-instance
- * deployments never double-send follow-up or reminder emails.
+ * Shared deterministic outbox recovery, follow-up & consultation reminder tick executed
+ * by both the background interval worker and manual POST /api/followups/tick requests.
+ * Guarded by an in-process lock, a PostgreSQL advisory lock, and per-client outreach
+ * advisory locks + claim tokens so concurrent replies, opt-outs, or bookings can never
+ * be overwritten or cause duplicate sends.
  */
 export async function runFollowUpSchedulerTick(
   actorLabel: string,
-  options: { auditWhenEmpty?: boolean } = {}
+  options: { auditWhenEmpty?: boolean; now?: Date } = {}
 ): Promise<SchedulerTickResult> {
   if (inFlight) {
     return {
@@ -88,15 +166,18 @@ export async function runFollowUpSchedulerTick(
       queued: 0,
       failed: 0,
       stopped: 0,
+      uncertain: 0,
+      recoveredSent: 0,
+      recoveredUncertain: 0,
       skippedOverlap: true,
     };
   }
   inFlight = true;
   try {
     const lockOutcome = await tryRunWithSchedulerLock(async (): Promise<SchedulerTickResult> => {
-      const data = await loadWorkspaceData();
-      const today = new Date().toISOString().slice(0, 10);
-      const tomorrow = addDaysToIsoDate(today, 1);
+      const now = options.now ?? new Date();
+      const nowMs = now.getTime();
+      const today = getBusinessDateInWAT(now);
       const retryDays = resolveFollowUpRetryDays();
       let promoted = 0;
       let processed = 0;
@@ -106,77 +187,256 @@ export async function runFollowUpSchedulerTick(
       let remindersSent = 0;
       let queued = 0;
       let failed = 0;
+      let uncertain = 0;
+      let recoveredSent = 0;
+      let recoveredUncertain = 0;
 
-      for (const fu of data.followUps) {
-        if (
-          fu.status === 'scheduled' &&
-          (fu.dueDate <= data.settings.businessDate || fu.dueDate <= today)
-        ) {
-          fu.status = 'due';
-          promoted += 1;
+      // 1) Recover expired sending leases (mark 'uncertain', never blind-resend)
+      //    and dispatch never-attempted transactional 'pending' outbox intents.
+      const recovery = await recoverExpiredOutboxLeases();
+      let data = await loadWorkspaceData();
+
+      for (const expired of recovery.expiredMarkedUncertain) {
+        recoveredUncertain += 1;
+        uncertain += 1;
+        if (expired.entityType === 'enquiry') {
+          const enq = data.enquiries.find((e) => e.id === expired.entityId);
+          await syncEnquiryAfterOutboxOutcome(
+            enq,
+            expired,
+            'uncertain',
+            { error: expired.error },
+            actorLabel
+          );
+        } else {
+          await addAuditEvent({
+            actor: actorLabel,
+            action: 'outbox_marked_uncertain',
+            entityType: expired.entityType === 'followup' ? 'followup' : 'consultation',
+            entityId: expired.entityId,
+            summary: `Expired outbox lease ${expired.id} (${expired.idempotencyKey}) marked uncertain; blind resend blocked pending operator verification.`,
+          });
         }
-        if (fu.status !== 'due') continue;
-        processed += 1;
+      }
 
-        const client = data.clients.find((c) => c.id === fu.clientId);
-        const repliedSinceCreated = await hasClientReplied(fu.clientEmail, fu.createdAt);
-        const rule = evaluateFollowUpRule({
-          followUp: fu,
-          clientOptedOut: Boolean(client?.optedOut),
-          clientReplied: repliedSinceCreated,
-          clientBooked:
-            client?.stage === 'consultation_booked' || client?.stage === 'active_client',
+      for (const pending of recovery.pendingToDispatch) {
+        const sup = await isClientSuppressedForOutreach(
+          pending.recipientEmail,
+          pending.entityType,
+          pending.entityId
+        );
+        if (sup.suppressed) {
+          await markOutboundSuppressed(
+            pending.idempotencyKey,
+            sup.reason || 'Suppressed prior to recovery dispatch.'
+          );
+          continue;
+        }
+
+        if (pending.entityType === 'consultation_reminder') {
+          const con = data.consultations.find((c) => c.id === pending.entityId);
+          if (!con || !isConsultationWithinReminderWindow(con.date, con.time, now, 24)) {
+            await markOutboundSuppressed(
+              pending.idempotencyKey,
+              'Consultation is outside the valid pre-session reminder window.'
+            );
+            continue;
+          }
+          const result = await dispatchEmailWithOutbox({
+            idempotencyKey: pending.idempotencyKey,
+            entityType: 'consultation_reminder',
+            entityId: pending.entityId,
+            to: pending.recipientEmail,
+            subject: pending.subject,
+            text: pending.bodyText,
+            senderName: pending.senderName,
+          });
+          if (result.ok) {
+            await markConsultationReminderSent(con.id);
+            remindersSent += 1;
+            recoveredSent += 1;
+          } else if (result.status === 'uncertain') {
+            uncertain += 1;
+          } else if (result.status === 'not_configured') {
+            queued += 1;
+          } else if (result.status !== 'suppressed' && result.status !== 'in_flight') {
+            failed += 1;
+          }
+          continue;
+        }
+
+        if (pending.entityType === 'enquiry') {
+          const enq = data.enquiries.find((e) => e.id === pending.entityId);
+          const result = await dispatchEmailWithOutbox({
+            idempotencyKey: pending.idempotencyKey,
+            entityType: 'enquiry',
+            entityId: pending.entityId,
+            to: pending.recipientEmail,
+            subject: pending.subject,
+            text: pending.bodyText,
+            senderName: pending.senderName,
+          });
+          if (result.ok) {
+            await syncEnquiryAfterOutboxOutcome(
+              enq,
+              pending,
+              'sent',
+              { providerId: result.providerId, sentAt: result.sentAt },
+              actorLabel
+            );
+            recoveredSent += 1;
+          } else if (result.status === 'uncertain' || result.status === 'in_flight') {
+            await syncEnquiryAfterOutboxOutcome(
+              enq,
+              pending,
+              'uncertain',
+              { error: result.error },
+              actorLabel
+            );
+            uncertain += 1;
+          } else if (result.status === 'not_configured') {
+            queued += 1;
+          } else if (result.status !== 'suppressed') {
+            await syncEnquiryAfterOutboxOutcome(
+              enq,
+              pending,
+              'failed',
+              { error: result.error },
+              actorLabel
+            );
+            failed += 1;
+          }
+          continue;
+        }
+
+        // Pending follow-up rows are handled uniformly through the atomic follow-up claim loop below
+      }
+
+      // Refresh workspace snapshot before running follow-up claims & reminders
+      data = await loadWorkspaceData();
+
+      // 2) Atomically claim, verify suppression, send, and conditionally finalize follow-ups
+      for (const candidate of data.followUps) {
+        const isPromotableScheduled =
+          candidate.status === 'scheduled' &&
+          (candidate.dueDate <= today || candidate.dueDate <= data.settings.businessDate);
+        if (!isPromotableScheduled && candidate.status !== 'due') {
+          continue;
+        }
+
+        const claim = await claimFollowUpForDispatch(candidate.id, {
+          businessDate: today >= data.settings.businessDate ? today : data.settings.businessDate,
+          allowPromoteScheduled: true,
+          nowMs,
         });
 
-        if (!rule.canSend) {
-          fu.status = rule.nextStatus;
-          fu.stopReason = rule.reason;
+        if (claim.action === 'skip') {
+          if (claim.reason === 'uncertain') {
+            uncertain += 1;
+          }
+          continue;
+        }
+
+        if (isPromotableScheduled) {
+          promoted += 1;
+        }
+        processed += 1;
+
+        if (claim.action === 'stopped') {
           stopped += 1;
-        } else {
-          const nextAttemptNumber = fu.unansweredCount + 1;
-          const emailResult = await dispatchEmailWithOutbox({
-            idempotencyKey: `fu:${fu.id}:attempt:${nextAttemptNumber}`,
-            entityType: 'followup',
-            entityId: fu.id,
-            to: fu.clientEmail,
-            subject: fu.subject,
-            text: fu.draftMessage,
-            senderName: data.settings.emailSenderName,
+          continue;
+        }
+
+        const fu = claim.followUp;
+        const emailResult = await dispatchEmailWithOutbox({
+          idempotencyKey: `fu:${fu.id}:attempt:${claim.attemptNumber}`,
+          entityType: 'followup',
+          entityId: fu.id,
+          to: fu.clientEmail,
+          subject: fu.subject,
+          text: fu.draftMessage,
+          senderName: data.settings.emailSenderName,
+        });
+
+        if (emailResult.ok) {
+          const nextUnanswered = claim.attemptNumber;
+          const reachedMax = nextUnanswered >= fu.maxAttempts;
+          const nextDueDate = reachedMax ? fu.dueDate : addDaysToIsoDate(today, retryDays);
+          const finalized = await finalizeFollowUpDispatch(fu.id, claim.claimToken, {
+            status: reachedMax ? 'stopped_max_attempts' : 'scheduled',
+            dueDate: nextDueDate,
+            unansweredCount: nextUnanswered,
+            lastSentAt: emailResult.sentAt,
+            deliveryProviderId: emailResult.providerId,
+            deliveryError: undefined,
+            stopReason: reachedMax
+              ? 'Stopped after 2 unanswered follow-up messages per policy.'
+              : `Attempt 1 accepted by provider; Attempt 2 scheduled for ${nextDueDate} if no reply.`,
           });
-          if (emailResult.ok) {
-            fu.unansweredCount += 1;
-            fu.lastSentAt = emailResult.sentAt;
-            fu.deliveryProviderId = emailResult.providerId;
-            fu.deliveryError = undefined;
-            if (fu.unansweredCount >= fu.maxAttempts) {
-              fu.status = 'stopped_max_attempts';
-              fu.stopReason = 'Stopped after 2 unanswered follow-up messages per policy.';
-            } else {
-              fu.dueDate = addDaysToIsoDate(today, retryDays);
-              fu.status = 'scheduled';
-              fu.stopReason = `Attempt 1 accepted by provider; Attempt 2 scheduled for ${fu.dueDate} if no reply.`;
+          if (finalized.applied) {
+            if (!reachedMax) {
               scheduledAttempt2 += 1;
             }
             sent += 1;
-          } else if (emailResult.status === 'not_configured') {
-            fu.deliveryError = emailResult.error;
-            queued += 1;
           } else {
-            fu.deliveryError = emailResult.error;
-            failed += 1;
+            // Concurrent reply/opt-out/booking suppressed the follow-up while HTTP send was in flight
+            stopped += 1;
           }
+        } else if (emailResult.status === 'suppressed') {
+          await finalizeFollowUpDispatch(fu.id, claim.claimToken, {
+            status: 'due',
+            dueDate: fu.dueDate,
+            unansweredCount: fu.unansweredCount,
+            lastSentAt: fu.lastSentAt,
+            stopReason: fu.stopReason,
+            deliveryProviderId: fu.deliveryProviderId,
+            deliveryError: emailResult.error,
+          });
+          stopped += 1;
+        } else if (emailResult.status === 'not_configured') {
+          await finalizeFollowUpDispatch(fu.id, claim.claimToken, {
+            status: 'due',
+            dueDate: fu.dueDate,
+            unansweredCount: fu.unansweredCount,
+            lastSentAt: fu.lastSentAt,
+            stopReason: fu.stopReason,
+            deliveryProviderId: fu.deliveryProviderId,
+            deliveryError: emailResult.error,
+          });
+          queued += 1;
+        } else if (emailResult.status === 'uncertain' || emailResult.status === 'in_flight') {
+          await finalizeFollowUpDispatch(fu.id, claim.claimToken, {
+            status: 'due',
+            dueDate: fu.dueDate,
+            unansweredCount: fu.unansweredCount,
+            lastSentAt: fu.lastSentAt,
+            stopReason: fu.stopReason,
+            deliveryProviderId: fu.deliveryProviderId,
+            deliveryError: emailResult.error,
+          });
+          uncertain += 1;
+          failed += 1;
+        } else {
+          await finalizeFollowUpDispatch(fu.id, claim.claimToken, {
+            status: 'due',
+            dueDate: fu.dueDate,
+            unansweredCount: fu.unansweredCount,
+            lastSentAt: fu.lastSentAt,
+            stopReason: fu.stopReason,
+            deliveryProviderId: fu.deliveryProviderId,
+            deliveryError: emailResult.error,
+          });
+          failed += 1;
         }
-        await updateFollowUp(fu);
       }
 
-      // Send real pre-session reminders for active consultations on today or tomorrow (WAT)
+      // 3) Send pre-session reminders strictly within the 24-hour pre-session window (WAT)
+      //    and never after the consultation start time.
       for (const con of data.consultations) {
-        if (
-          con.reminderSent ||
-          con.status === 'cancelled' ||
-          con.status === 'completed' ||
-          (con.date !== today && con.date !== tomorrow)
-        ) {
+        if (con.reminderSent || con.status === 'cancelled' || con.status === 'completed') {
+          continue;
+        }
+        if (!isConsultationWithinReminderWindow(con.date, con.time, now, 24)) {
           continue;
         }
         const client = data.clients.find((c) => c.id === con.clientId);
@@ -194,24 +454,45 @@ export async function runFollowUpSchedulerTick(
         if (reminderResult.ok) {
           await markConsultationReminderSent(con.id);
           remindersSent += 1;
+        } else if (reminderResult.status === 'uncertain') {
+          uncertain += 1;
         }
       }
 
-      lastTickAt = new Date().toISOString();
+      lastTickAt = now.toISOString();
 
       await enforceDataRetention(data.settings.dataRetentionDays, actorLabel);
 
-      if (options.auditWhenEmpty || promoted > 0 || processed > 0 || remindersSent > 0) {
+      if (
+        options.auditWhenEmpty ||
+        promoted > 0 ||
+        processed > 0 ||
+        remindersSent > 0 ||
+        recoveredSent > 0 ||
+        recoveredUncertain > 0
+      ) {
         await addAuditEvent({
           actor: actorLabel,
           action: 'scheduler_tick',
           entityType: 'followup',
           entityId: 'batch',
-          summary: `Scheduler promoted ${promoted} scheduled → due, processed ${processed}: ${sent} follow-ups accepted (${scheduledAttempt2} queued Attempt 2), ${remindersSent} consultation reminder(s) sent, ${queued} awaiting email setup, ${failed} failed, ${stopped} stopped`,
+          summary: `Scheduler promoted ${promoted} scheduled → due, processed ${processed}: ${sent} follow-ups accepted (${scheduledAttempt2} queued Attempt 2), ${remindersSent} consultation reminder(s) sent, ${recoveredSent} recovered, ${recoveredUncertain} lease(s) marked uncertain, ${uncertain} total uncertain, ${queued} awaiting email setup, ${failed} failed, ${stopped} stopped`,
         });
       }
 
-      return { promoted, processed, sent, scheduledAttempt2, remindersSent, queued, failed, stopped };
+      return {
+        promoted,
+        processed,
+        sent,
+        scheduledAttempt2,
+        remindersSent,
+        queued,
+        failed,
+        stopped,
+        uncertain,
+        recoveredSent,
+        recoveredUncertain,
+      };
     });
 
     if (!lockOutcome.acquired) {
@@ -224,6 +505,9 @@ export async function runFollowUpSchedulerTick(
         queued: 0,
         failed: 0,
         stopped: 0,
+        uncertain: 0,
+        recoveredSent: 0,
+        recoveredUncertain: 0,
         skippedOverlap: true,
       };
     }

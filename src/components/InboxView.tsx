@@ -41,6 +41,7 @@ const STATUS_LABELS: Record<EnquiryRecord['status'], string> = {
   approved_sent: 'Approved & emailed',
   approved_queued: 'Approved (email not configured)',
   delivery_failed: 'Send failed (retryable)',
+  delivery_uncertain: 'Uncertain delivery — verify',
   taken_over: 'Taken over',
   rejected: 'Rejected',
   duplicate: 'Duplicate',

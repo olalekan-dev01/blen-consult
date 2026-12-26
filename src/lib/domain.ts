@@ -222,6 +222,46 @@ export function verifyDraftClaimsAgainstCitations(params: {
   return { grounded: true };
 }
 
+export function verifyOperationalClaimsAgainstSnapshot(params: {
+  answer: string;
+  opsSummary: string;
+  citations: Citation[];
+}): { grounded: boolean; violation?: string } {
+  const answer = params.answer || '';
+  const policyCheck = verifyDraftClaimsAgainstCitations({
+    draftReply: answer,
+    category: 'service_info',
+    citations: params.citations,
+    requiresCitation: false,
+  });
+  if (!policyCheck.grounded && policyCheck.violation && !policyCheck.violation.startsWith('unverified_numeric_claim')) {
+    return policyCheck;
+  }
+
+  const referenceBlob = `${params.opsSummary} ${params.citations.map((c) => `${c.title} ${c.excerpt}`).join(' ')}`
+    .toLowerCase()
+    .replace(/,/g, '');
+
+  // Verify every standalone percentage, currency amount, or integer/decimal metric in the answer
+  const tokens = [
+    ...(answer.match(/\b\d+(?:\.\d+)?%/g) ?? []),
+    ...(answer.match(/(?:₦|ngn|usd|\$|£|€)\s?\d[\d,.]*/gi) ?? []),
+    ...(answer.match(/\b\d+(?:\.\d+)?\b/g) ?? []),
+  ];
+
+  const allowedCommonNumbers = new Set(['1', '2', '24', '2023']);
+  for (const raw of tokens) {
+    const normalized = raw.toLowerCase().replace(/\s+/g, ' ').replace(/,/g, '').trim();
+    const digitsOnly = normalized.replace(/[^0-9.%]/g, '');
+    if (allowedCommonNumbers.has(digitsOnly)) continue;
+    if (!referenceBlob.includes(normalized) && (!digitsOnly || !referenceBlob.includes(digitsOnly))) {
+      return { grounded: false, violation: `unverified_operational_claim:${raw}` };
+    }
+  }
+
+  return { grounded: true };
+}
+
 export function classifyEnquiryHeuristic(message: string, subject = ''): {
   category: EnquiryCategory;
   urgency: 'high' | 'medium' | 'low';
@@ -594,14 +634,46 @@ export function isSlotAvailable(
   });
 }
 
+export function getBusinessDateInWAT(now: Date = new Date()): string {
+  // Africa/Lagos is UTC+1 year-round (no DST)
+  const watMs = now.getTime() + 60 * 60 * 1000;
+  return new Date(watMs).toISOString().slice(0, 10);
+}
+
+export function getMinutesUntilConsultationWAT(
+  date: string,
+  time: string,
+  now: Date = new Date()
+): number | null {
+  if (!isValidCalendarDate(date) || timeToMinutes(time) === null) return null;
+  const appointmentMs = Date.parse(`${date}T${time}:00+01:00`);
+  if (!Number.isFinite(appointmentMs)) return null;
+  return Math.floor((appointmentMs - now.getTime()) / 60_000);
+}
+
+export function isConsultationWithinReminderWindow(
+  date: string,
+  time: string,
+  now: Date = new Date(),
+  maxHoursAhead = 24
+): boolean {
+  const minsUntil = getMinutesUntilConsultationWAT(date, time, now);
+  if (minsUntil === null) return false;
+  return minsUntil > 0 && minsUntil <= maxHoursAhead * 60;
+}
+
 export function getAvailableSlotsForDate(
   date: string,
   consultations: Pick<ConsultationRecord, 'date' | 'time' | 'status' | 'durationMinutes'>[],
-  durationMinutes = 45
+  durationMinutes = 45,
+  workingHoursStart = '09:00',
+  workingHoursEnd = '17:00'
 ): string[] {
   if (!isValidCalendarDate(date)) return [];
-  return BUSINESS_SLOTS.filter((slot) =>
-    isSlotAvailable(date, slot, consultations, durationMinutes)
+  return BUSINESS_SLOTS.filter(
+    (slot) =>
+      isPermittedBusinessSlot(slot, durationMinutes, workingHoursStart, workingHoursEnd) &&
+      isSlotAvailable(date, slot, consultations, durationMinutes)
   );
 }
 
